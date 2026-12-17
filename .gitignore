@@ -1,0 +1,23 @@
+# Legacy reference folders in local workspace
+turnplus-client/
+docs/
+.dsh-tmp/
+.dsh-project-memory/
+TpSidebar.kt
+
+# Rust / Tauri build artifacts
+/src-tauri/target/
+/src-tauri/gen/
+/dist/
+/node_modules/
+
+# Bundled/built binaries (rebuilt by scripts)
+/src-tauri/resources/engine/turnplus-engine.exe
+/engine/turnplus-engine.exe
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

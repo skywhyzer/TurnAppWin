@@ -1,0 +1,746 @@
+pub mod elevation;
+pub mod engine;
+pub mod models;
+pub mod parsers;
+pub mod storage;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use url::Url;
+use uuid::Uuid;
+
+use crate::engine::AppState;
+use crate::models::{
+    now_ms, AppSettings, AppSnapshot, CredsStatus, ImportResult, PingResultDto, Subscription,
+    WdttServer,
+};
+use crate::parsers::{parse_import_content, resolve_profile_title, DEFAULT_SUBSCRIPTION_NAME};
+use crate::storage::Storage;
+
+const SUBSCRIPTION_USER_AGENT: &str = "TURNPLUS/0.1.0";
+const SUBSCRIPTION_TIMEOUT_SECS: u64 = 20;
+const SUBSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Tauri IPC Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_state(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppSnapshot {
+    let servers = state.servers.lock().map(|g| g.clone()).unwrap_or_default();
+    let subscriptions = state
+        .subscriptions
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
+    let selected_server_id = settings
+        .selected_server_id
+        .clone()
+        .filter(|id| servers.iter().any(|s| &s.id == id))
+        .or_else(|| servers.first().map(|s| s.id.clone()));
+    let connection_state = state
+        .connection_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let stats = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
+    let creds = state.creds.lock().map(|g| g.clone()).unwrap_or_default();
+    let logs = state
+        .logs
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default();
+    let engine_version = state
+        .engine_version
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let engine_found = state.resolve_engine_path(&app).is_some();
+
+    AppSnapshot {
+        is_elevated: elevation::is_elevated(),
+        engine_version,
+        engine_found,
+        device_id: state.device_id.clone(),
+        servers,
+        selected_server_id,
+        subscriptions,
+        settings,
+        connection_state,
+        stats,
+        creds,
+        logs,
+    }
+}
+
+#[tauri::command]
+fn check_elevation() -> bool {
+    elevation::is_elevated()
+}
+
+#[tauri::command]
+async fn relaunch_as_admin(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.disconnect(&app).await;
+    elevation::relaunch_as_admin()?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn connect(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    server_id: String,
+) -> Result<(), String> {
+    let arc = state.inner().clone();
+    arc.connect(&app, &server_id).await
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.disconnect(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn select_server(
+    state: State<'_, Arc<AppState>>,
+    server_id: Option<String>,
+) -> Result<(), String> {
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Ошибка доступа к настройкам".to_string())?;
+    settings.selected_server_id = server_id;
+    state.storage.save_settings(&settings)
+}
+
+#[tauri::command]
+fn update_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let normalized = settings.normalized();
+    {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "Ошибка доступа к настройкам".to_string())?;
+        *guard = normalized.clone();
+        state.storage.save_settings(&guard)?;
+    }
+    Ok(normalized)
+}
+
+#[tauri::command]
+async fn refresh_creds(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CredsStatus, String> {
+    state.refresh_creds(&app).await
+}
+
+#[tauri::command]
+fn import_text(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    content: String,
+) -> Result<ImportResult, String> {
+    let parsed = parse_import_content(&content)?;
+    let (added, updated) = merge_servers(&state, parsed.servers, None)?;
+    let total = added + updated;
+    state.push_log(
+        &app,
+        "info",
+        "subscription",
+        format!("Импортировано серверов: {total} (новых: {added}, обновлено: {updated})"),
+    );
+    Ok(ImportResult {
+        added,
+        updated,
+        total,
+        subscription: None,
+    })
+}
+
+#[tauri::command]
+fn delete_server(state: State<'_, Arc<AppState>>, server_id: String) -> Result<(), String> {
+    let mut servers = state
+        .servers
+        .lock()
+        .map_err(|_| "Ошибка доступа к серверам".to_string())?;
+    servers.retain(|s| s.id != server_id);
+    state.storage.save_servers(&servers)?;
+
+    if let Ok(mut settings) = state.settings.lock() {
+        if settings.selected_server_id.as_deref() == Some(server_id.as_str()) {
+            settings.selected_server_id = servers.first().map(|s| s.id.clone());
+            let _ = state.storage.save_settings(&settings);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn ping_server(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    server_id: String,
+) -> Result<PingResultDto, String> {
+    state.ping_server(&app, &server_id).await
+}
+
+#[tauri::command]
+async fn ping_all_servers(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PingResultDto>, String> {
+    let ids: Vec<String> = state
+        .servers
+        .lock()
+        .map(|g| g.iter().map(|s| s.id.clone()).collect())
+        .unwrap_or_default();
+
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        match state.ping_server(&app, &id).await {
+            Ok(dto) => results.push(dto),
+            Err(err) => results.push(PingResultDto {
+                server_id: id,
+                latency_ms: None,
+                error: Some(err),
+            }),
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+async fn add_subscription(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    name: Option<String>,
+) -> Result<ImportResult, String> {
+    let target_url = url.trim().to_string();
+    let parsed_url = validate_subscription_url(&target_url)?;
+
+    // Reuse existing subscription if same URL is already added
+    let existing_id = state
+        .subscriptions
+        .lock()
+        .ok()
+        .and_then(|subs| {
+            subs.iter()
+                .find(|s| s.url.eq_ignore_ascii_case(&target_url))
+                .map(|s| s.id.clone())
+        });
+    let sub_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let fetched = fetch_subscription_http(&target_url).await?;
+    let parsed = parse_import_content(&fetched.body)?;
+
+    let resolved_name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            if !fetched.profile_title.is_empty() {
+                Some(fetched.profile_title.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if !parsed.name.is_empty() && parsed.name != DEFAULT_SUBSCRIPTION_NAME {
+                Some(parsed.name.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| parsed_url.host_str().map(|h| h.to_string()))
+        .unwrap_or_else(|| "Подписка".to_string());
+
+    let (added, updated) = merge_servers(&state, parsed.servers, Some(sub_id.clone()))?;
+    let total = added + updated;
+
+    let sub = Subscription {
+        id: sub_id.clone(),
+        name: resolved_name,
+        url: target_url,
+        last_updated_ms: now_ms(),
+        server_count: total,
+        last_error: None,
+    };
+
+    {
+        let mut subs = state
+            .subscriptions
+            .lock()
+            .map_err(|_| "Ошибка доступа к подпискам".to_string())?;
+        if let Some(slot) = subs.iter_mut().find(|s| s.id == sub.id) {
+            *slot = sub.clone();
+        } else {
+            subs.push(sub.clone());
+        }
+        state.storage.save_subscriptions(&subs)?;
+    }
+
+    state.push_log(
+        &app,
+        "info",
+        "subscription",
+        format!("Подписка «{}» загружена: {} серверов", sub.name, total),
+    );
+
+    Ok(ImportResult {
+        added,
+        updated,
+        total,
+        subscription: Some(sub),
+    })
+}
+
+#[tauri::command]
+async fn refresh_subscription(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    subscription_id: String,
+) -> Result<ImportResult, String> {
+    refresh_subscription_inner(&app, state.inner(), &subscription_id).await
+}
+
+#[tauri::command]
+async fn refresh_all_subscriptions(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ImportResult>, String> {
+    let ids: Vec<String> = state
+        .subscriptions
+        .lock()
+        .map(|g| g.iter().map(|s| s.id.clone()).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for id in ids {
+        if let Ok(res) = refresh_subscription_inner(&app, state.inner(), &id).await {
+            out.push(res);
+        }
+    }
+    Ok(out)
+}
+
+async fn refresh_subscription_inner(
+    app: &AppHandle,
+    state: &AppState,
+    subscription_id: &str,
+) -> Result<ImportResult, String> {
+    let existing = state
+        .subscriptions
+        .lock()
+        .map_err(|_| "Ошибка доступа к подпискам".to_string())?
+        .iter()
+        .find(|s| s.id == subscription_id)
+        .cloned()
+        .ok_or_else(|| "Подписка не найдена".to_string())?;
+
+    match fetch_subscription_http(&existing.url).await {
+        Ok(fetched) => match parse_import_content(&fetched.body) {
+            Ok(parsed) => {
+                let (added, updated) =
+                    merge_servers(state, parsed.servers, Some(existing.id.clone()))?;
+                let total = added + updated;
+
+                let new_name = if !fetched.profile_title.is_empty() {
+                    fetched.profile_title
+                } else {
+                    existing.name.clone()
+                };
+
+                let updated_sub = Subscription {
+                    id: existing.id.clone(),
+                    name: new_name,
+                    url: existing.url.clone(),
+                    last_updated_ms: now_ms(),
+                    server_count: total,
+                    last_error: None,
+                };
+
+                {
+                    let mut subs = state
+                        .subscriptions
+                        .lock()
+                        .map_err(|_| "Ошибка доступа к подпискам".to_string())?;
+                    if let Some(slot) = subs.iter_mut().find(|s| s.id == updated_sub.id) {
+                        *slot = updated_sub.clone();
+                    }
+                    state.storage.save_subscriptions(&subs)?;
+                }
+
+                state.push_log(
+                    app,
+                    "info",
+                    "subscription",
+                    format!(
+                        "Подписка «{}» обновлена ({} серверов)",
+                        updated_sub.name, total
+                    ),
+                );
+
+                Ok(ImportResult {
+                    added,
+                    updated,
+                    total,
+                    subscription: Some(updated_sub),
+                })
+            }
+            Err(err) => {
+                record_subscription_error(state, &existing.id, &err);
+                state.push_log(app, "error", "subscription", &err);
+                Err(err)
+            }
+        },
+        Err(err) => {
+            record_subscription_error(state, &existing.id, &err);
+            state.push_log(app, "error", "subscription", &err);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+fn delete_subscription(
+    state: State<'_, Arc<AppState>>,
+    subscription_id: String,
+) -> Result<(), String> {
+    {
+        let mut subs = state
+            .subscriptions
+            .lock()
+            .map_err(|_| "Ошибка доступа к подпискам".to_string())?;
+        subs.retain(|s| s.id != subscription_id);
+        state.storage.save_subscriptions(&subs)?;
+    }
+    {
+        let mut servers = state
+            .servers
+            .lock()
+            .map_err(|_| "Ошибка доступа к серверам".to_string())?;
+        servers.retain(|s| s.subscription_id.as_deref() != Some(subscription_id.as_str()));
+        state.storage.save_servers(&servers)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_logs(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if let Ok(mut logs) = state.logs.lock() {
+        logs.clear();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Subscription HTTP + merge helpers
+// ---------------------------------------------------------------------------
+
+struct FetchedSubscription {
+    body: String,
+    profile_title: String,
+}
+
+fn validate_subscription_url(raw: &str) -> Result<Url, String> {
+    if raw.is_empty() {
+        return Err("Пустой адрес подписки".to_string());
+    }
+    let url = Url::parse(raw).map_err(|_| "Некорректный адрес подписки".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Поддерживаются только адреса http:// и https://".to_string());
+    }
+    if url.host_str().unwrap_or("").is_empty() {
+        return Err("В адресе подписки не указан сервер".to_string());
+    }
+    Ok(url)
+}
+
+async fn fetch_subscription_http(url: &str) -> Result<FetchedSubscription, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
+        .user_agent(SUBSCRIPTION_USER_AGENT)
+        .build()
+        .map_err(|e| format!("Ошибка инициализации HTTP-клиента: {e}"))?;
+
+    let resp = client
+        .get(url)
+        .header("Accept", "*/*")
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось загрузить подписку: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Сервер подписки вернул HTTP {}", status.as_u16()));
+    }
+
+    let header_title = resp
+        .headers()
+        .get("profile-title")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Не удалось прочитать ответ подписки: {e}"))?;
+
+    if bytes.len() > SUBSCRIPTION_MAX_BYTES {
+        return Err("Ответ подписки слишком большой (лимит 4 МБ)".to_string());
+    }
+
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    if body.trim().is_empty() {
+        return Err("Сервер вернул пустой ответ".to_string());
+    }
+
+    let profile_title = resolve_profile_title(header_title.as_deref(), &body);
+    Ok(FetchedSubscription {
+        body,
+        profile_title,
+    })
+}
+
+fn merge_servers(
+    state: &AppState,
+    incoming: Vec<WdttServer>,
+    subscription_id: Option<String>,
+) -> Result<(usize, usize), String> {
+    let mut servers = state
+        .servers
+        .lock()
+        .map_err(|_| "Ошибка доступа к серверам".to_string())?;
+
+    let existing_by_id: HashMap<String, (Option<u64>, Option<String>)> = servers
+        .iter()
+        .map(|s| (s.id.clone(), (s.latency_ms, s.last_error.clone())))
+        .collect();
+
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    if let Some(ref sub_id) = subscription_id {
+        // Remove old servers from this subscription before re-inserting refreshed set
+        servers.retain(|s| s.subscription_id.as_deref() != Some(sub_id.as_str()));
+    }
+
+    for mut srv in incoming {
+        srv.subscription_id = subscription_id.clone().or(srv.subscription_id);
+        if let Some((lat, err)) = existing_by_id.get(&srv.id) {
+            srv.latency_ms = *lat;
+            srv.last_error = err.clone();
+            updated += 1;
+        } else {
+            added += 1;
+        }
+
+        if let Some(pos) = servers.iter().position(|s| s.id == srv.id) {
+            servers[pos] = srv;
+        } else {
+            servers.push(srv);
+        }
+    }
+
+    state.storage.save_servers(&servers)?;
+
+    // Auto-select first server if none is selected
+    if let Ok(mut settings) = state.settings.lock() {
+        let valid_selection = settings
+            .selected_server_id
+            .as_ref()
+            .map(|id| servers.iter().any(|s| &s.id == id))
+            .unwrap_or(false);
+        if !valid_selection {
+            settings.selected_server_id = servers.first().map(|s| s.id.clone());
+            let _ = state.storage.save_settings(&settings);
+        }
+    }
+
+    Ok((added, updated))
+}
+
+fn record_subscription_error(state: &AppState, sub_id: &str, err: &str) {
+    if let Ok(mut subs) = state.subscriptions.lock() {
+        if let Some(s) = subs.iter_mut().find(|s| s.id == sub_id) {
+            s.last_error = Some(err.to_string());
+        }
+        let _ = state.storage.save_subscriptions(&subs);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System Tray & App Bootstrap
+// ---------------------------------------------------------------------------
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)?;
+    let toggle_item =
+        MenuItem::with_id(app, "toggle", "Подключить / Отключить", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &toggle_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("turnplus-tray")
+        .menu(&menu)
+        .tooltip("TURNPLUS")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "toggle" => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_handle.state::<Arc<AppState>>();
+                    if state.is_connected_or_connecting() {
+                        state.disconnect(&app_handle).await;
+                    } else {
+                        let target_id = {
+                            let selected = state
+                                .settings
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.selected_server_id.clone());
+                            selected.or_else(|| {
+                                state
+                                    .servers
+                                    .lock()
+                                    .ok()
+                                    .and_then(|v| v.first().map(|s| s.id.clone()))
+                            })
+                        };
+                        if let Some(id) = target_id {
+                            let arc = state.inner().clone();
+                            let _ = arc.connect(&app_handle, &id).await;
+                        } else {
+                            show_main_window(&app_handle);
+                        }
+                    }
+                });
+            }
+            "quit" => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_handle.state::<Arc<AppState>>();
+                    state.disconnect(&app_handle).await;
+                    app_handle.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let storage = Storage::new().expect("failed to initialize TURNPLUS storage directory");
+    let shared_state = Arc::new(AppState::new(storage));
+
+    let app = tauri::Builder::default()
+        .manage(shared_state)
+        .setup(|app| {
+            setup_tray(app)?;
+
+            // Probe engine version in the background
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<Arc<AppState>>();
+                let ver = state.probe_engine_version(&handle).await;
+                if !ver.is_empty() {
+                    state.push_log(
+                        &handle,
+                        "info",
+                        "app",
+                        format!("Обнаружен turnplus-engine {ver}"),
+                    );
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app_handle = window.app_handle().clone();
+                let state = app_handle.state::<Arc<AppState>>();
+                let minimize_to_tray = state
+                    .settings
+                    .lock()
+                    .map(|s| s.minimize_to_tray)
+                    .unwrap_or(true);
+
+                api.prevent_close();
+                if minimize_to_tray {
+                    let _ = window.hide();
+                } else {
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_handle.state::<Arc<AppState>>();
+                        st.disconnect(&app_handle).await;
+                        app_handle.exit(0);
+                    });
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            check_elevation,
+            relaunch_as_admin,
+            connect,
+            disconnect,
+            select_server,
+            update_settings,
+            refresh_creds,
+            import_text,
+            delete_server,
+            ping_server,
+            ping_all_servers,
+            add_subscription,
+            refresh_subscription,
+            refresh_all_subscriptions,
+            delete_subscription,
+            clear_logs,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building TURNPLUS Tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<Arc<AppState>>();
+            if state.is_connected_or_connecting() {
+                tauri::async_runtime::block_on(state.disconnect(app_handle));
+            }
+        }
+    });
+}

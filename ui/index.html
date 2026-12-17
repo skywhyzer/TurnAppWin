@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TURNPLUS</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ═══ ЛЕВАЯ КОЛОНКА: ПАНЕЛЬ ПОДКЛЮЧЕНИЯ ═══ -->
+    <aside class="left-panel">
+      <!-- Верхняя мини-шапка -->
+      <header class="brand-bar">
+        <div class="brand-left">
+          <span class="brand-dot" id="brandDot"></span>
+          <span class="brand-name">TURNPLUS</span>
+          <span class="brand-version" id="engineVersion">v0.1.0</span>
+        </div>
+        <button type="button" class="admin-badge" id="adminBadge" title="Статус прав администратора">
+          ADMIN
+        </button>
+      </header>
+
+      <!-- Главная карточка статуса и кнопка питания -->
+      <section class="status-card" id="statusCard" data-state="disconnected">
+        <div class="status-meta-row">
+          <div class="status-label-wrap">
+            <span class="status-dot" id="statusDot"></span>
+            <span class="status-text" id="statusText">Отключено</span>
+          </div>
+          <div class="status-right-meta">
+            <span class="route-badge hidden" id="routeBadge">—</span>
+            <span class="uptime-text" id="uptimeText">00:00:00</span>
+          </div>
+        </div>
+
+        <div class="power-wrap">
+          <button
+            type="button"
+            class="power-btn"
+            id="powerBtn"
+            data-state="disconnected"
+            aria-label="Подключить или отключить"
+            title="Подключить / Отключить"
+          >
+            <span class="power-ring"></span>
+            <span class="power-core">
+              <svg class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2v8" />
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              </svg>
+              <span class="power-hint" id="powerHint">СТАРТ</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="error-banner hidden" id="errorBanner"></div>
+
+        <!-- Выбранный сервер -->
+        <button type="button" class="selected-server-card" id="selectedServerCard" title="Перейти к списку серверов">
+          <span class="server-flag" id="selectedServerFlag">🌐</span>
+          <div class="selected-server-info">
+            <div class="selected-server-name" id="selectedServerName">Сервер не выбран</div>
+            <div class="selected-server-sub" id="selectedServerSub">Выберите сервер справа</div>
+          </div>
+          <span class="ping-pill ping-none" id="selectedServerPing">—</span>
+        </button>
+      </section>
+
+      <!-- Сегментный переключатель БС (Белые списки) -->
+      <section class="bs-row" aria-label="Режим белых списков">
+        <span class="bs-label" title="Режим обхода белых списков (БС)">БС</span>
+        <div class="segmented segmented-sm" id="bsSegmented" role="radiogroup" aria-label="Белые списки">
+          <button type="button" class="seg-btn active" data-bs="auto">Авто</button>
+          <button type="button" class="seg-btn" data-bs="on">Вкл</button>
+          <button type="button" class="seg-btn" data-bs="off">Выкл</button>
+        </div>
+      </section>
+
+      <!-- Компактные метрики и локальные креды -->
+      <section class="telemetry-box">
+        <div class="metrics-row">
+          <div class="traffic-pair">
+            <span class="metric-item"><span class="metric-arrow down">↓</span><span id="rxBytes">0.0 МБ</span></span>
+            <span class="metric-item"><span class="metric-arrow up">↑</span><span id="txBytes">0.0 МБ</span></span>
+          </div>
+          <span class="workers-badge" id="workersBadge" title="Активные воркеры туннеля">0 ворк.</span>
+        </div>
+        <div class="creds-row">
+          <div class="creds-status-wrap">
+            <span class="creds-dot" id="credsDot"></span>
+            <span class="creds-text" id="credsText">Креды: проверка...</span>
+          </div>
+          <button type="button" class="icon-btn icon-btn-xs" id="refreshCredsBtn" title="Обновить локальные креды">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+              <path d="M21 3v5h-5" />
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <!-- Нижняя панель переключения вкладок -->
+      <nav class="left-nav" aria-label="Разделы">
+        <button type="button" class="nav-tab active" data-tab="servers">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="7" rx="2" />
+            <rect x="2" y="14" width="20" height="7" rx="2" />
+            <line x1="6" y1="6.5" x2="6.01" y2="6.5" />
+            <line x1="6" y1="17.5" x2="6.01" y2="17.5" />
+          </svg>
+          <span>Серверы</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="subscriptions">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+          </svg>
+          <span>Подписки</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          <span>Логи</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>Настройки</span>
+        </button>
+      </nav>
+    </aside>
+
+    <!-- ═══ ПРАВАЯ ОБЛАСТЬ: КОНТЕНТ ВКЛАДОК ═══ -->
+    <main class="right-panel">
+      <!-- 1. ВКЛАДКА: СЕРВЕРЫ -->
+      <section class="tab-view active" id="tab-servers">
+        <div class="panel-header">
+          <div class="chip-bar" id="serverFilterChips">
+            <button type="button" class="chip active" data-filter="all">Все</button>
+          </div>
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary" id="pingAllBtn" title="Измерить пинг всех серверов">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+              <span>Пинг</span>
+            </button>
+            <button type="button" class="btn btn-primary" id="openImportBtn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="12" y1="5" x2="12" y2="19" />
+                <line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+              <span>Импорт</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel-body scroll-area" id="serversListWrap">
+          <div class="servers-list" id="serversList"></div>
+          <div class="empty-state hidden" id="serversEmpty">
+            <div class="empty-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="7" rx="2" />
+                <rect x="2" y="14" width="20" height="7" rx="2" />
+                <line x1="6" y1="6.5" x2="6.01" y2="6.5" />
+                <line x1="6" y1="17.5" x2="6.01" y2="17.5" />
+              </svg>
+            </div>
+            <div class="empty-title">Нет серверов</div>
+            <div class="empty-desc">Добавьте ссылку qwdtt://, wdtt:// или URL подписки</div>
+            <button type="button" class="btn btn-primary" id="emptyImportBtn">
+              Добавить сервер или подписку
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. ВКЛАДКА: ПОДПИСКИ -->
+      <section class="tab-view" id="tab-subscriptions">
+        <div class="panel-header">
+          <h2 class="panel-title">Подписки</h2>
+        </div>
+        <div class="panel-body scroll-area">
+          <form class="sub-form" id="addSubForm">
+            <input
+              type="url"
+              class="input"
+              id="subUrlInput"
+              placeholder="URL подписки (https://...)"
+              required
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="sub-form-row">
+              <input
+                type="text"
+                class="input"
+                id="subNameInput"
+                placeholder="Название (необязательно)"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn-primary" id="addSubBtn">Добавить</button>
+            </div>
+          </form>
+
+          <div class="subs-list" id="subsList"></div>
+          <div class="empty-state hidden" id="subsEmpty">
+            <div class="empty-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+            </div>
+            <div class="empty-title">Подписок пока нет</div>
+            <div class="empty-desc">Вставьте URL выше, чтобы синхронизировать список серверов</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. ВКЛАДКА: ЛОГИ -->
+      <section class="tab-view" id="tab-logs">
+        <div class="panel-header">
+          <div class="logs-header-left">
+            <div class="segmented segmented-sm" id="logFilterSegmented">
+              <button type="button" class="seg-btn active" data-log-filter="all">Все</button>
+              <button type="button" class="seg-btn" data-log-filter="error">Ошибки</button>
+            </div>
+            <span class="log-count" id="logCount">0</span>
+          </div>
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary" id="copyLogsBtn" title="Копировать логи">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              <span>Копировать</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-danger-hover" id="clearLogsBtn" title="Очистить логи">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+              </svg>
+              <span>Очистить</span>
+            </button>
+          </div>
+        </div>
+        <div class="logs-terminal scroll-area" id="logsTerminal" aria-live="off"></div>
+      </section>
+
+      <!-- 4. ВКЛАДКА: НАСТРОЙКИ -->
+      <section class="tab-view" id="tab-settings">
+        <div class="panel-header">
+          <h2 class="panel-title">Настройки</h2>
+          <span class="saved-indicator" id="settingsSavedBadge">Сохранено</span>
+        </div>
+        <div class="panel-body scroll-area">
+          <div class="settings-stack">
+            <!-- Группа: Туннель -->
+            <div class="settings-group">
+              <div class="settings-group-title">Туннель</div>
+
+              <div class="setting-row setting-row-col">
+                <div class="setting-label">Режим туннеля</div>
+                <div class="segmented" id="tunnelModeSegmented">
+                  <button type="button" class="seg-btn active" data-tunnel-mode="wintun">WinTUN (весь трафик)</button>
+                  <button type="button" class="seg-btn" data-tunnel-mode="socks">SOCKS5 (127.0.0.1:1080)</button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">MTU</div>
+                  <div class="setting-desc">Размер пакета туннеля (по умолчанию 1280)</div>
+                </div>
+                <input
+                  type="number"
+                  class="input input-num"
+                  id="mtuInput"
+                  min="576"
+                  max="9000"
+                  step="1"
+                  value="1280"
+                />
+              </div>
+            </div>
+
+            <!-- Группа: Протокол и сеть -->
+            <div class="settings-group">
+              <div class="settings-group-title">Сеть и обфускация</div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">Обфускация</div>
+                  <div class="setting-desc">Профиль маскировки трафика</div>
+                </div>
+                <div class="segmented segmented-sm" id="obfsSegmented">
+                  <button type="button" class="seg-btn active" data-obfs="video">video</button>
+                  <button type="button" class="seg-btn" data-obfs="audio">audio</button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">Транспорт TURN</div>
+                  <div class="setting-desc">Протокол доставки до релея</div>
+                </div>
+                <div class="segmented segmented-sm" id="turnTransportSegmented">
+                  <button type="button" class="seg-btn active" data-turn-transport="udp">udp</button>
+                  <button type="button" class="seg-btn" data-turn-transport="tcp">tcp</button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">DNS</div>
+                  <div class="setting-desc">Резолвер для туннеля</div>
+                </div>
+                <div class="segmented segmented-sm" id="dnsSegmented">
+                  <button type="button" class="seg-btn active" data-dns="yandex">yandex</button>
+                  <button type="button" class="seg-btn" data-dns="cloudflare">cloudflare</button>
+                  <button type="button" class="seg-btn" data-dns="system">system</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Группа: Приложение -->
+            <div class="settings-group">
+              <div class="settings-group-title">Приложение</div>
+
+              <label class="setting-row setting-toggle-row" for="minimizeToTrayToggle">
+                <div>
+                  <div class="setting-label">Сворачивать в трей при закрытии</div>
+                  <div class="setting-desc">Окно скрывается в область уведомлений вместо выхода</div>
+                </div>
+                <span class="switch">
+                  <input type="checkbox" id="minimizeToTrayToggle" checked />
+                  <span class="switch-track"></span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ═══ МОДАЛ ИМПОРТА ═══ -->
+  <div class="modal-backdrop hidden" id="importModal" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 class="modal-title" id="importModalTitle">Импорт сервера или подписки</h3>
+        <button type="button" class="icon-btn" id="closeImportModalBtn" aria-label="Закрыть">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <form id="importForm">
+        <textarea
+          class="textarea"
+          id="importTextarea"
+          rows="4"
+          placeholder="Вставьте qwdtt://..., wdtt://..., JSON/base64 или https://... (URL подписки)"
+          spellcheck="false"
+        ></textarea>
+        <div class="modal-hint">Можно вставить одну или несколько строк. URL подписки добавится автоматически.</div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="cancelImportBtn">Отмена</button>
+          <button type="submit" class="btn btn-primary" id="submitImportBtn">Импортировать</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══ TOAST-УВЕДОМЛЕНИЯ ═══ -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
