@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDescribeStdinLineMasksSecrets(t *testing.T) {
@@ -208,5 +210,71 @@ func TestHandlePinTurnCommand(t *testing.T) {
 	handlePinTurnCommand(h, "PIN_TURN|")
 	if got := h.pinned(); got != "" {
 		t.Fatalf("pinned after empty clear = %q, want empty", got)
+	}
+}
+
+func TestRunDirectPingProbe(t *testing.T) {
+	if res := runDirectPingProbe(context.Background(), "", "pw", "video", 200*time.Millisecond); res.OK || res.Reason != "missing_peer" {
+		t.Fatalf("empty peer: got %+v", res)
+	}
+	if res := runDirectPingProbe(context.Background(), "127.0.0.1:56002", "", "video", 200*time.Millisecond); res.OK || res.Reason != "missing_password" {
+		t.Fatalf("empty password: got %+v", res)
+	}
+	if res := runDirectPingProbe(context.Background(), "bad-addr-no-port", "pw", "video", 200*time.Millisecond); res.OK || res.Reason == "" {
+		t.Fatalf("bad peer addr: got %+v", res)
+	}
+
+	const password = "test-ping-direct-password"
+	wrapKey, err := deriveWrapKey(password)
+	if err != nil {
+		t.Fatalf("deriveWrapKey: %v", err)
+	}
+
+	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer srvConn.Close()
+
+	go func() {
+		buf := make([]byte, 1700)
+		plain := make([]byte, 1700)
+		var nonce [12]byte
+		state, _ := NewObfsState(wrapKey)
+		for {
+			n, addr, rErr := srvConn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			raw := buf[:n]
+			if !obfsIsRTPPacket(raw) {
+				continue
+			}
+			m, uErr := obfsUnwrapPacket(wrapKey, raw, plain, &nonce)
+			if uErr != nil || len(plain[:m]) <= len(diagReqMagicPrefix) {
+				continue
+			}
+			var req struct {
+				N string `json:"n"`
+			}
+			if err := json.Unmarshal(plain[len(diagReqMagicPrefix):m], &req); err != nil || req.N == "" {
+				continue
+			}
+			replyBody, _ := json.Marshal(struct {
+				N  string `json:"n"`
+				St string `json:"st"`
+			}{N: req.N, St: "ok"})
+			replyPlain := append(append([]byte{}, diagReplyMagicPrefix...), replyBody...)
+			cfg, _ := NewObfsConfig("video")
+			cfg.UseExt = obfsHasExtHeader(raw)
+			if wire, wErr := obfsWrapPacket(nil, replyPlain, cfg, state); wErr == nil {
+				_, _ = srvConn.WriteToUDP(wire, addr)
+			}
+		}
+	}()
+
+	res := runDirectPingProbe(context.Background(), srvConn.LocalAddr().String(), password, "video", time.Second)
+	if !res.OK || res.RTTMs < 1 {
+		t.Fatalf("expected OK probe, got %+v", res)
 	}
 }

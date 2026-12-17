@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use url::Url;
 use uuid::Uuid;
 
-use crate::engine::AppState;
+use crate::engine::{AppState, EVENT_SERVER_PING_UPDATED};
 use crate::models::{
-    now_ms, AppSettings, AppSnapshot, CredsStatus, ImportResult, PingResultDto, Subscription,
-    WdttServer,
+    now_ms, AppSettings, AppSnapshot, CredsStatus, DiagReport, ImportResult, PingResultDto,
+    Subscription, WdttServer,
 };
 use crate::parsers::{parse_import_content, resolve_profile_title, DEFAULT_SUBSCRIPTION_NAME};
 use crate::storage::Storage;
@@ -206,18 +206,47 @@ async fn ping_all_servers(
         .map(|g| g.iter().map(|s| s.id.clone()).collect())
         .unwrap_or_default();
 
-    let mut results = Vec::with_capacity(ids.len());
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+    let state_arc = state.inner().clone();
+    let mut handles = Vec::with_capacity(ids.len());
+
     for id in ids {
-        match state.ping_server(&app, &id).await {
-            Ok(dto) => results.push(dto),
-            Err(err) => results.push(PingResultDto {
-                server_id: id,
-                latency_ms: None,
-                error: Some(err),
-            }),
+        let sem = semaphore.clone();
+        let st = state_arc.clone();
+        let app_handle = app.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            match st.ping_server(&app_handle, &id).await {
+                Ok(dto) => dto,
+                Err(err) => {
+                    let dto = PingResultDto {
+                        server_id: id,
+                        latency_ms: None,
+                        error: Some(err),
+                    };
+                    let _ = app_handle.emit(EVENT_SERVER_PING_UPDATED, &dto);
+                    dto
+                }
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(dto) = handle.await {
+            results.push(dto);
         }
     }
     Ok(results)
+}
+
+#[tauri::command]
+async fn run_diagnostics(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    server_id: Option<String>,
+) -> Result<DiagReport, String> {
+    state.run_diagnostics(&app, server_id).await
 }
 
 #[tauri::command]
@@ -664,6 +693,51 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn apply_dark_titlebar(win: &tauri::WebviewWindow) {
+    use core::ffi::c_void;
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+    let Ok(raw_hwnd) = win.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+
+    let dark_mode: i32 = 1;
+    let border_color: u32 = 0x0042281Eu32; // #1E2842 in BGR COLORREF
+    let caption_color: u32 = 0x0020100Bu32; // #0B1020 in BGR COLORREF
+    let text_color: u32 = 0x00F2EAE6u32; // #E6EAF2 in BGR COLORREF
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            20u32, // DWMWA_USE_IMMERSIVE_DARK_MODE
+            &dark_mode as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            34u32, // DWMWA_BORDER_COLOR
+            &border_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            35u32, // DWMWA_CAPTION_COLOR
+            &caption_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            36u32, // DWMWA_TEXT_COLOR
+            &text_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
 fn report_startup_error(msg: &str) {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let dir = std::path::PathBuf::from(appdata).join("TurnplusWin");
@@ -692,6 +766,15 @@ fn report_startup_error(msg: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = format!("PANIC at {loc}: {info}");
+        report_startup_error(&msg);
+    }));
+
     let storage = match Storage::new() {
         Ok(s) => s,
         Err(e) => {
@@ -699,6 +782,7 @@ pub fn run() {
             return;
         }
     };
+
     let shared_state = Arc::new(AppState::new(storage));
 
     let build_res = tauri::Builder::default()
@@ -713,6 +797,13 @@ pub fn run() {
                     "app",
                     format!("Не удалось инициализировать значок трея: {err}"),
                 );
+            }
+
+            if let Some(win) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                apply_dark_titlebar(&win);
+                let _ = win.show();
+                let _ = win.set_focus();
             }
 
             // Probe engine version in the background
@@ -767,6 +858,7 @@ pub fn run() {
             delete_server,
             ping_server,
             ping_all_servers,
+            run_diagnostics,
             add_subscription,
             refresh_subscription,
             refresh_all_subscriptions,

@@ -13,7 +13,12 @@
       <!-- Верхняя мини-шапка -->
       <header class="brand-bar">
         <div class="brand-left">
-          <span class="brand-dot" id="brandDot"></span>
+          <svg class="brand-logo" id="brandLogo" viewBox="0 0 108 108" width="22" height="22" aria-hidden="true">
+            <rect width="108" height="108" fill="#0B1020" />
+            <rect x="18" y="18" width="72" height="72" fill="#11182B" />
+            <path fill="#FFFFFF" d="M26,35h30v8h-11v30h-8v-30h-11z" />
+            <path fill="#42A5F5" d="M67,43h8v7h7v8h-7v7h-8v-7h-7v-8h7z" />
+          </svg>
           <span class="brand-name">TURNPLUS</span>
           <span class="brand-version" id="engineVersion">v0.1.0</span>
         </div>
@@ -59,7 +64,7 @@
 
         <!-- Выбранный сервер -->
         <button type="button" class="selected-server-card" id="selectedServerCard" title="Перейти к списку серверов">
-          <span class="server-flag" id="selectedServerFlag">🌐</span>
+          <span class="server-flag" id="selectedServerFlag"></span>
           <div class="selected-server-info">
             <div class="selected-server-name" id="selectedServerName">Сервер не выбран</div>
             <div class="selected-server-sub" id="selectedServerSub">Выберите сервер справа</div>
@@ -92,11 +97,12 @@
             <span class="creds-dot" id="credsDot"></span>
             <span class="creds-text" id="credsText">Креды: проверка...</span>
           </div>
-          <button type="button" class="icon-btn icon-btn-xs" id="refreshCredsBtn" title="Обновить локальные креды">
+          <button type="button" class="creds-refresh-btn" id="refreshCredsBtn" title="Обновить локальные креды">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
               <path d="M21 3v5h-5" />
             </svg>
+            <span id="refreshCredsLabel">Обновить</span>
           </button>
         </div>
       </section>
@@ -118,6 +124,13 @@
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </svg>
           <span>Подписки</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="diagnostics">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <path d="M8.5 12h2l1.2-2.5 1.8 5 1.2-2.5h1.8" />
+          </svg>
+          <span>Диагн.</span>
         </button>
         <button type="button" class="nav-tab" data-tab="logs">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -223,7 +236,47 @@
         </div>
       </section>
 
-      <!-- 3. ВКЛАДКА: ЛОГИ -->
+      <!-- 3. ВКЛАДКА: ДИАГНОСТИКА -->
+      <section class="tab-view" id="tab-diagnostics">
+        <div class="panel-header">
+          <div class="diag-header-info">
+            <h2 class="panel-title">Диагностика</h2>
+            <div class="diag-subtitle" id="diagServerLabel">Без сервера — только система и креды</div>
+          </div>
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary" id="copyDiagBtn" title="Копировать отчёт диагностики" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              <span>Копировать</span>
+            </button>
+            <button type="button" class="btn btn-primary" id="runDiagBtn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="5 3 19 12 5 21 5 3" />
+              </svg>
+              <span id="runDiagLabel">Запустить</span>
+            </button>
+          </div>
+        </div>
+        <div class="panel-body scroll-area">
+          <div class="diag-summary hidden" id="diagSummary"></div>
+          <div class="diag-list" id="diagList"></div>
+          <div class="empty-state" id="diagEmpty">
+            <div class="empty-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="M8.5 12h2l1.2-2.5 1.8 5 1.2-2.5h1.8" />
+              </svg>
+            </div>
+            <div class="empty-title">Проверка системы и сети</div>
+            <div class="empty-desc">Проверит права, движок, локальные креды и доступность выбранного сервера</div>
+            <button type="button" class="btn btn-primary" id="emptyRunDiagBtn">Запустить диагностику</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. ВКЛАДКА: ЛОГИ -->
       <section class="tab-view" id="tab-logs">
         <div class="panel-header">
           <div class="logs-header-left">
@@ -253,7 +306,7 @@
         <div class="logs-terminal scroll-area" id="logsTerminal" aria-live="off"></div>
       </section>
 
-      <!-- 4. ВКЛАДКА: НАСТРОЙКИ -->
+      <!-- 5. ВКЛАДКА: НАСТРОЙКИ -->
       <section class="tab-view" id="tab-settings">
         <div class="panel-header">
           <h2 class="panel-title">Настройки</h2>

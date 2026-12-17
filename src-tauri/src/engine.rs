@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
 use crate::models::{
-    now_ms, AppSettings, BsMode, ConnectionState, CredsStatus, LogEntry, PingResultDto,
-    Subscription, TunnelStats, WdttServer, DEFAULT_DIRECT_PORT, DEFAULT_DTLS_PORT,
+    now_ms, AppSettings, BsMode, ConnectionState, CredsStatus, DiagCheck, DiagReport, LogEntry,
+    PingResultDto, Subscription, TunnelStats, WdttServer, DEFAULT_DIRECT_PORT, DEFAULT_DTLS_PORT,
     DEFAULT_LISTEN_PORT, DEFAULT_RAW_PORT,
 };
 use crate::parsers::{ensure_peer_port, with_peer_port};
@@ -29,6 +29,8 @@ pub const EVENT_STATE_CHANGED: &str = "state-changed";
 pub const EVENT_STATS_UPDATED: &str = "stats-updated";
 pub const EVENT_LOG_ADDED: &str = "log-added";
 pub const EVENT_CREDS_UPDATED: &str = "creds-updated";
+pub const EVENT_SERVER_PING_UPDATED: &str = "server-ping-updated";
+pub const EVENT_DIAG_PROGRESS: &str = "diag-progress";
 
 struct RunningProcess {
     session_id: u64,
@@ -884,6 +886,7 @@ impl AppState {
         let args = build_ping_args(&server, &settings, &self.device_id, &cache_path);
         let mut cmd = build_hidden_command(&engine_path);
         cmd.args(&args)
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -891,25 +894,29 @@ impl AppState {
             .spawn()
             .map_err(|e| format!("Не удалось запустить пинг: {e}"))?;
 
-        let output = match tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await {
+        let output = match tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
                 let err_msg = format!("Ошибка пинга: {e}");
                 self.update_server_ping(&server.id, None, Some(err_msg.clone()));
-                return Ok(PingResultDto {
+                let dto = PingResultDto {
                     server_id: server.id,
                     latency_ms: None,
                     error: Some(err_msg),
-                });
+                };
+                let _ = app.emit(EVENT_SERVER_PING_UPDATED, &dto);
+                return Ok(dto);
             }
             Err(_) => {
-                let err_msg = "Таймаут проверки (20 с)".to_string();
+                let err_msg = "Таймаут проверки (15 с)".to_string();
                 self.update_server_ping(&server.id, None, Some(err_msg.clone()));
-                return Ok(PingResultDto {
+                let dto = PingResultDto {
                     server_id: server.id,
                     latency_ms: None,
                     error: Some(err_msg),
-                });
+                };
+                let _ = app.emit(EVENT_SERVER_PING_UPDATED, &dto);
+                return Ok(dto);
             }
         };
 
@@ -944,11 +951,13 @@ impl AppState {
         }
 
         self.update_server_ping(&server.id, latency, error.clone());
-        Ok(PingResultDto {
+        let dto = PingResultDto {
             server_id: server.id,
             latency_ms: latency,
             error,
-        })
+        };
+        let _ = app.emit(EVENT_SERVER_PING_UPDATED, &dto);
+        Ok(dto)
     }
 
     fn update_server_ping(&self, server_id: &str, latency_ms: Option<u64>, error: Option<String>) {
@@ -959,6 +968,454 @@ impl AppState {
             }
             let _ = self.storage.save_servers(&servers);
         }
+    }
+
+    /// Runs comprehensive diagnostics across elevation, engine, local TURN creds, and selected server.
+    pub async fn run_diagnostics(
+        &self,
+        app: &AppHandle,
+        server_id: Option<String>,
+    ) -> Result<DiagReport, String> {
+        let total_start = Instant::now();
+        let mut checks: Vec<DiagCheck> = Vec::new();
+        let mut diag_summary: Option<String> = None;
+
+        let settings = self
+            .settings
+            .lock()
+            .map(|s| s.clone().normalized())
+            .unwrap_or_default();
+
+        // 1. Elevation check
+        {
+            let step_start = Instant::now();
+            emit_diag_progress(
+                app,
+                "elevation",
+                "Права администратора",
+                "running",
+                "Проверка прав процесса...",
+                0,
+            );
+            let elevated = crate::elevation::is_elevated();
+            let (status, detail) = if elevated {
+                (
+                    "ok".to_string(),
+                    "Запущено с правами администратора (WinTUN доступен)".to_string(),
+                )
+            } else if settings.connection_mode == "wintun" {
+                (
+                    "warn".to_string(),
+                    "Нет прав администратора — для режима WinTUN потребуется перезапуск с правами администратора".to_string(),
+                )
+            } else {
+                (
+                    "warn".to_string(),
+                    "Запущено без прав администратора (режим SOCKS5 работает без прав)".to_string(),
+                )
+            };
+            let check = DiagCheck {
+                id: "elevation".to_string(),
+                title: "Права администратора".to_string(),
+                status,
+                detail,
+                duration_ms: step_start.elapsed().as_millis() as u64,
+            };
+            let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+            checks.push(check);
+        }
+
+        // 2. Engine + version + wintun.dll check
+        let engine_path = {
+            let step_start = Instant::now();
+            emit_diag_progress(
+                app,
+                "engine",
+                "Движок и WinTUN",
+                "running",
+                "Поиск turnplus-engine.exe и wintun.dll...",
+                0,
+            );
+            let resolved = self.resolve_engine_path(app);
+            let check = match &resolved {
+                None => DiagCheck {
+                    id: "engine".to_string(),
+                    title: "Движок и WinTUN".to_string(),
+                    status: "fail".to_string(),
+                    detail: "Не найден turnplus-engine.exe".to_string(),
+                    duration_ms: step_start.elapsed().as_millis() as u64,
+                },
+                Some(ep) => {
+                    let existing_ver = self
+                        .engine_version
+                        .lock()
+                        .map(|v| v.clone())
+                        .unwrap_or_default();
+                    let ver = if existing_ver.is_empty() {
+                        self.probe_engine_version(app).await
+                    } else {
+                        existing_ver
+                    };
+                    let wintun_ok = ep
+                        .parent()
+                        .map(|dir| dir.join("wintun.dll").is_file())
+                        .unwrap_or(false);
+                    let ver_label = if ver.is_empty() {
+                        "версия неизвестна".to_string()
+                    } else {
+                        format!("v{ver}")
+                    };
+                    let (status, detail) = if wintun_ok {
+                        (
+                            "ok".to_string(),
+                            format!("turnplus-engine.exe ({ver_label}), wintun.dll найден"),
+                        )
+                    } else if settings.connection_mode == "wintun" {
+                        (
+                            "fail".to_string(),
+                            format!("turnplus-engine.exe ({ver_label}), отсутствует wintun.dll рядом с движком"),
+                        )
+                    } else {
+                        (
+                            "warn".to_string(),
+                            format!("turnplus-engine.exe ({ver_label}), отсутствует wintun.dll (WinTUN недоступен)"),
+                        )
+                    };
+                    DiagCheck {
+                        id: "engine".to_string(),
+                        title: "Движок и WinTUN".to_string(),
+                        status,
+                        detail,
+                        duration_ms: step_start.elapsed().as_millis() as u64,
+                    }
+                }
+            };
+            let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+            checks.push(check);
+            resolved
+        };
+
+        // 3. Local TURN credentials check
+        let cache_path = self.storage.creds_cache_path();
+        {
+            let step_start = Instant::now();
+            emit_diag_progress(
+                app,
+                "creds",
+                "Локальные TURN-креды",
+                "running",
+                "Проверка кэша TURN-кредов...",
+                0,
+            );
+            let check = if !self.storage.creds_cache_exists() {
+                DiagCheck {
+                    id: "creds".to_string(),
+                    title: "Локальные TURN-креды".to_string(),
+                    status: "warn".to_string(),
+                    detail: "Кэш кредов пуст — нажмите Обновить".to_string(),
+                    duration_ms: step_start.elapsed().as_millis() as u64,
+                }
+            } else if let Some(ref ep) = engine_path {
+                let args = vec![
+                    "-check-creds".to_string(),
+                    "-device-id".to_string(),
+                    normalized_device_id(&self.device_id),
+                    "-go-dns".to_string(),
+                    settings.go_dns.clone(),
+                    "-vk-creds-cache".to_string(),
+                    cache_path.to_string_lossy().into_owned(),
+                    "-turn-transport".to_string(),
+                    settings.turn_transport.clone(),
+                ];
+                let mut cmd = build_hidden_command(ep);
+                cmd.args(&args)
+                    .kill_on_drop(true)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                let (status, detail) = match cmd.spawn() {
+                    Err(e) => (
+                        "fail".to_string(),
+                        format!("Не удалось запустить проверку кредов: {e}"),
+                    ),
+                    Ok(child) => match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        child.wait_with_output(),
+                    )
+                    .await
+                    {
+                        Err(_) => (
+                            "fail".to_string(),
+                            "Таймаут проверки TURN-кредов (15 с)".to_string(),
+                        ),
+                        Ok(Err(e)) => (
+                            "fail".to_string(),
+                            format!("Ошибка выполнения -check-creds: {e}"),
+                        ),
+                        Ok(Ok(out)) => {
+                            let combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            );
+                            parse_creds_check_output(&combined, out.status.code())
+                        }
+                    },
+                };
+
+                DiagCheck {
+                    id: "creds".to_string(),
+                    title: "Локальные TURN-креды".to_string(),
+                    status,
+                    detail,
+                    duration_ms: step_start.elapsed().as_millis() as u64,
+                }
+            } else {
+                DiagCheck {
+                    id: "creds".to_string(),
+                    title: "Локальные TURN-креды".to_string(),
+                    status: "fail".to_string(),
+                    detail: "Кэш найден, но отсутствует turnplus-engine.exe".to_string(),
+                    duration_ms: step_start.elapsed().as_millis() as u64,
+                }
+            };
+            let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+            checks.push(check);
+        }
+
+        // 4. Selected server check (-diag)
+        let target_id = server_id.or_else(|| settings.selected_server_id.clone());
+        if let Some(sid) = target_id {
+            let server_opt = self
+                .servers
+                .lock()
+                .ok()
+                .and_then(|list| list.iter().find(|s| s.id == sid).cloned());
+
+            if let Some(server) = server_opt {
+                if settings.bs_mode != BsMode::On {
+                    let bs_start = Instant::now();
+                    emit_diag_progress(
+                        app,
+                        "bs_mode",
+                        "Режим белых списков",
+                        "running",
+                        "Проверка выбранного режима маршрутизации...",
+                        0,
+                    );
+                    let bs_detail = match settings.bs_mode {
+                        BsMode::Auto => "Режим Авто: проверяется прямой маршрут с откатом на TURN",
+                        BsMode::Off => "Режим Выкл: прямое подключение без TURN",
+                        BsMode::On => "Режим Вкл: принудительно через TURN",
+                    };
+                    let bs_check = DiagCheck {
+                        id: "bs_mode".to_string(),
+                        title: "Режим белых списков".to_string(),
+                        status: "ok".to_string(),
+                        detail: bs_detail.to_string(),
+                        duration_ms: bs_start.elapsed().as_millis() as u64,
+                    };
+                    let _ = app.emit(EVENT_DIAG_PROGRESS, &bs_check);
+                    checks.push(bs_check);
+                }
+
+                let srv_start = Instant::now();
+                let srv_title = format!("Сервер: {}", server.name);
+                emit_diag_progress(
+                    app,
+                    "server",
+                    &srv_title,
+                    "running",
+                    &format!("Диагностика канала до {}...", server.name),
+                    0,
+                );
+
+                if let Some(ref ep) = engine_path {
+                    let args = build_diag_args(&server, &settings, &self.device_id, &cache_path);
+                    let mut cmd = build_hidden_command(ep);
+                    cmd.args(&args)
+                        .kill_on_drop(true)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+
+                    match cmd.spawn() {
+                        Err(e) => {
+                            let check = DiagCheck {
+                                id: "server".to_string(),
+                                title: srv_title,
+                                status: "fail".to_string(),
+                                detail: format!("Не удалось запустить диагностику: {e}"),
+                                duration_ms: srv_start.elapsed().as_millis() as u64,
+                            };
+                            let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+                            checks.push(check);
+                        }
+                        Ok(child) => match tokio::time::timeout(
+                            Duration::from_secs(25),
+                            child.wait_with_output(),
+                        )
+                        .await
+                        {
+                            Err(_) => {
+                                let check = DiagCheck {
+                                    id: "server".to_string(),
+                                    title: srv_title,
+                                    status: "fail".to_string(),
+                                    detail: "Таймаут диагностики сервера (25 с)".to_string(),
+                                    duration_ms: srv_start.elapsed().as_millis() as u64,
+                                };
+                                let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+                                checks.push(check);
+                            }
+                            Ok(Err(e)) => {
+                                let check = DiagCheck {
+                                    id: "server".to_string(),
+                                    title: srv_title,
+                                    status: "fail".to_string(),
+                                    detail: format!("Ошибка выполнения -diag: {e}"),
+                                    duration_ms: srv_start.elapsed().as_millis() as u64,
+                                };
+                                let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+                                checks.push(check);
+                            }
+                            Ok(Ok(out)) => {
+                                let elapsed = srv_start.elapsed().as_millis() as u64;
+                                let combined = format!(
+                                    "{}\n{}",
+                                    String::from_utf8_lossy(&out.stdout),
+                                    String::from_utf8_lossy(&out.stderr)
+                                );
+                                let parsed = parse_diag_output(&combined, elapsed);
+                                if let Some(s) = parsed.summary {
+                                    diag_summary = Some(s);
+                                }
+
+                                if !parsed.checks.is_empty() {
+                                    let agg_status = if parsed
+                                        .checks
+                                        .iter()
+                                        .any(|c| c.status == "fail")
+                                    {
+                                        "fail"
+                                    } else if parsed.checks.iter().any(|c| c.status == "warn") {
+                                        "warn"
+                                    } else {
+                                        "ok"
+                                    };
+                                    let agg_detail = diag_summary.clone().unwrap_or_else(|| {
+                                        format!("Выполнено проверок: {}", parsed.checks.len())
+                                    });
+                                    let srv_check = DiagCheck {
+                                        id: "server".to_string(),
+                                        title: srv_title,
+                                        status: agg_status.to_string(),
+                                        detail: agg_detail,
+                                        duration_ms: elapsed,
+                                    };
+                                    let _ = app.emit(EVENT_DIAG_PROGRESS, &srv_check);
+                                    checks.push(srv_check);
+
+                                    for sub in parsed.checks {
+                                        let _ = app.emit(EVENT_DIAG_PROGRESS, &sub);
+                                        checks.push(sub);
+                                    }
+                                } else {
+                                    let (status, detail) = fallback_diag_status(
+                                        &combined,
+                                        parsed.direct_scan.as_deref(),
+                                        parsed.creds_unavailable.as_deref(),
+                                        diag_summary.as_deref(),
+                                        out.status.success(),
+                                        out.status.code(),
+                                    );
+                                    let srv_check = DiagCheck {
+                                        id: "server".to_string(),
+                                        title: srv_title,
+                                        status,
+                                        detail,
+                                        duration_ms: elapsed,
+                                    };
+                                    let _ = app.emit(EVENT_DIAG_PROGRESS, &srv_check);
+                                    checks.push(srv_check);
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    let check = DiagCheck {
+                        id: "server".to_string(),
+                        title: srv_title,
+                        status: "fail".to_string(),
+                        detail: "Не найден turnplus-engine.exe".to_string(),
+                        duration_ms: srv_start.elapsed().as_millis() as u64,
+                    };
+                    let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+                    checks.push(check);
+                }
+            } else {
+                let step_start = Instant::now();
+                emit_diag_progress(
+                    app,
+                    "server",
+                    "Сервер",
+                    "running",
+                    "Поиск выбранного сервера...",
+                    0,
+                );
+                let check = DiagCheck {
+                    id: "server".to_string(),
+                    title: "Сервер".to_string(),
+                    status: "fail".to_string(),
+                    detail: format!("Выбранный сервер ({sid}) не найден"),
+                    duration_ms: step_start.elapsed().as_millis() as u64,
+                };
+                let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+                checks.push(check);
+            }
+        } else {
+            let step_start = Instant::now();
+            emit_diag_progress(
+                app,
+                "server",
+                "Сервер",
+                "running",
+                "Проверка выбранного сервера...",
+                0,
+            );
+            let check = DiagCheck {
+                id: "server".to_string(),
+                title: "Сервер".to_string(),
+                status: "warn".to_string(),
+                detail: "Сервер не выбран — диагностика канала пропущена".to_string(),
+                duration_ms: step_start.elapsed().as_millis() as u64,
+            };
+            let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+            checks.push(check);
+        }
+
+        let passed = checks.iter().filter(|c| c.status == "ok").count();
+        let warnings = checks.iter().filter(|c| c.status == "warn").count();
+        let failed = checks.iter().filter(|c| c.status == "fail").count();
+        let total_ms = total_start.elapsed().as_millis() as u64;
+
+        let summary = diag_summary.unwrap_or_else(|| {
+            if failed == 0 && warnings == 0 {
+                "Все проверки пройдены успешно".to_string()
+            } else if failed == 0 {
+                format!("Проверок: {}, предупреждений: {warnings}", checks.len())
+            } else {
+                format!("Обнаружены проблемы: ошибок — {failed}, предупреждений — {warnings}")
+            }
+        });
+
+        Ok(DiagReport {
+            checks,
+            summary,
+            passed,
+            warnings,
+            failed,
+            total_ms,
+        })
     }
 }
 
@@ -1106,6 +1563,255 @@ pub fn build_ping_args(
     args
 }
 
+pub fn build_diag_args(
+    server: &WdttServer,
+    settings: &AppSettings,
+    device_id: &str,
+    creds_cache_path: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "-diag".to_string(),
+        "-peer".to_string(),
+        effective_peer(server),
+        "-password".to_string(),
+        server.password.clone(),
+        "-device-id".to_string(),
+        normalized_device_id(device_id),
+        "-go-dns".to_string(),
+        settings.go_dns.clone(),
+        "-obfs".to_string(),
+        settings.obfs_mode.clone(),
+        "-turn-transport".to_string(),
+        settings.turn_transport.clone(),
+        "-vk-creds-cache".to_string(),
+        creds_cache_path.to_string_lossy().into_owned(),
+        "-diag-ports".to_string(),
+        build_diag_ports(server),
+    ];
+
+    if server.no_dtls {
+        args.push("-notls".to_string());
+    }
+
+    let dk = server.diag_key.trim();
+    if !dk.is_empty() {
+        args.push("-diag-key".to_string());
+        args.push(dk.to_string());
+    }
+
+    args
+}
+
+fn normalized_device_id(device_id: &str) -> String {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn emit_diag_progress(
+    app: &AppHandle,
+    id: &str,
+    title: &str,
+    status: &str,
+    detail: &str,
+    duration_ms: u64,
+) {
+    let check = DiagCheck {
+        id: id.to_string(),
+        title: title.to_string(),
+        status: status.to_string(),
+        detail: detail.to_string(),
+        duration_ms,
+    };
+    let _ = app.emit(EVENT_DIAG_PROGRESS, &check);
+}
+
+fn parse_creds_check_output(combined: &str, exit_code: Option<i32>) -> (String, String) {
+    for line in combined.lines() {
+        if let Some(payload) = payload_after(line.trim(), "CREDS_CHECK|") {
+            let parts: Vec<&str> = payload.splitn(5, '|').collect();
+            let raw_status = parts.first().copied().unwrap_or("").trim();
+            let sets = parts
+                .get(1)
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let turn_ms = parts
+                .get(3)
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(-1);
+            let detail = parts.get(4).copied().unwrap_or("").trim();
+
+            if raw_status.eq_ignore_ascii_case("ok") {
+                let msg = if turn_ms >= 0 {
+                    format!(
+                        "Наборов: {sets}, TURN Allocate: {turn_ms} мс{}",
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({detail})")
+                        }
+                    )
+                } else if detail.is_empty() {
+                    format!("Наборов: {sets}, проверка успешна")
+                } else {
+                    format!("Наборов: {sets} ({detail})")
+                };
+                return ("ok".to_string(), msg);
+            }
+            if raw_status.eq_ignore_ascii_case("empty") {
+                return (
+                    "warn".to_string(),
+                    if detail.is_empty() {
+                        "Кэш кредов пуст — нажмите Обновить".to_string()
+                    } else {
+                        detail.to_string()
+                    },
+                );
+            }
+            let msg = if detail.is_empty() {
+                format!("Ошибка проверки TURN-кредов (наборов: {sets})")
+            } else {
+                format!("Ошибка TURN-кредов (наборов: {sets}): {detail}")
+            };
+            return ("fail".to_string(), msg);
+        }
+    }
+
+    let last_line = combined
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let detail = if last_line.is_empty() {
+        format!("Проверка кредов завершилась с кодом {exit_code:?}")
+    } else {
+        last_line.to_string()
+    };
+    ("fail".to_string(), detail)
+}
+
+struct ParsedDiagOutput {
+    checks: Vec<DiagCheck>,
+    summary: Option<String>,
+    direct_scan: Option<String>,
+    creds_unavailable: Option<String>,
+}
+
+fn parse_diag_output(combined: &str, elapsed_ms: u64) -> ParsedDiagOutput {
+    let mut checks = Vec::new();
+    let mut summary: Option<String> = None;
+    let mut direct_scan: Option<String> = None;
+    let mut creds_unavailable: Option<String> = None;
+
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(payload) = payload_after(trimmed, "DIRECT_SCAN|") {
+            direct_scan = Some(payload.trim().to_string());
+        }
+        if let Some(payload) = payload_after(trimmed, "CREDS_UNAVAILABLE|") {
+            creds_unavailable = Some(payload.trim().to_string());
+        }
+
+        let Some(after_diag) = payload_after(trimmed, "[ДИАГ]") else {
+            continue;
+        };
+        let msg = after_diag.trim();
+        if msg.is_empty() || msg.starts_with('═') || msg.starts_with('–') {
+            continue;
+        }
+
+        if let Some(rest) = msg.strip_prefix("Итог:") {
+            let s = rest.trim();
+            if !s.is_empty() {
+                summary = Some(s.to_string());
+            }
+            continue;
+        }
+
+        let (status, body) = if let Some(rest) = msg.strip_prefix('✓') {
+            ("ok", rest.trim())
+        } else if let Some(rest) = msg.strip_prefix('✗') {
+            ("fail", rest.trim())
+        } else if let Some(rest) = msg.strip_prefix('!') {
+            ("warn", rest.trim())
+        } else if msg.to_lowercase().contains("предупрежд") {
+            ("warn", msg)
+        } else {
+            continue;
+        };
+
+        let (title, detail) = if let Some((t, d)) = body.split_once(':') {
+            (t.trim().to_string(), d.trim().to_string())
+        } else {
+            ("Диагностика сервера".to_string(), body.to_string())
+        };
+
+        let idx = checks.len();
+        checks.push(DiagCheck {
+            id: format!("server_diag_{idx}"),
+            title,
+            status: status.to_string(),
+            detail,
+            duration_ms: elapsed_ms,
+        });
+    }
+
+    ParsedDiagOutput {
+        checks,
+        summary,
+        direct_scan,
+        creds_unavailable,
+    }
+}
+
+fn fallback_diag_status(
+    combined: &str,
+    direct_scan: Option<&str>,
+    creds_unavailable: Option<&str>,
+    summary: Option<&str>,
+    success: bool,
+    exit_code: Option<i32>,
+) -> (String, String) {
+    if let Some(scan) = direct_scan {
+        let has_ok = scan.contains("ok(");
+        let status = if has_ok { "ok" } else { "warn" };
+        return (status.to_string(), format!("Прямое сканирование: {scan}"));
+    }
+    if let Some(creds_err) = creds_unavailable {
+        return (
+            "fail".to_string(),
+            format!("Нет рабочих TURN-кредов: {creds_err}"),
+        );
+    }
+    if success {
+        return (
+            "ok".to_string(),
+            summary
+                .unwrap_or("Диагностика сервера завершена успешно")
+                .to_string(),
+        );
+    }
+    let last_line = combined
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let detail = if last_line.is_empty() {
+        format!("Диагностика завершилась с кодом {exit_code:?}")
+    } else {
+        format!("Код {exit_code:?}: {last_line}")
+    };
+    ("fail".to_string(), detail)
+}
+
 fn build_diag_ports(server: &WdttServer) -> String {
     let direct = if server.direct_port > 0 {
         server.direct_port
@@ -1149,7 +1855,12 @@ fn describe_args_masked(args: &[String]) -> String {
         out.push(arg.clone());
         mask_next = matches!(
             arg.as_str(),
-            "-password" | "-socks-pass" | "-vk-creds-token" | "-vk-creds-key" | "-vk-creds-cache-key"
+            "-password"
+                | "-diag-key"
+                | "-socks-pass"
+                | "-vk-creds-token"
+                | "-vk-creds-key"
+                | "-vk-creds-cache-key"
         );
     }
     out.join(" ")

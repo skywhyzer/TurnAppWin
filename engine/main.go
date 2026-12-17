@@ -325,6 +325,28 @@ func formatPingErrorLine(hashCount int, err error) string {
 	return fmt.Sprintf("PING_ERROR|All hashes failed. Last error: %v", err)
 }
 
+func runDirectPingProbe(ctx context.Context, peerAddr, password, obfsMode string, timeout time.Duration) directProbeResult {
+	if strings.TrimSpace(peerAddr) == "" {
+		return directProbeResult{Reason: "missing_peer"}
+	}
+	directPeer, err := net.ResolveUDPAddr("udp", peerAddr)
+	if err != nil {
+		return directProbeResult{Reason: sanitizeHashCheckMessage(err.Error())}
+	}
+	if strings.TrimSpace(password) == "" {
+		return directProbeResult{Reason: "missing_password"}
+	}
+	wrapKey, err := deriveWrapKey(password)
+	if err != nil {
+		return directProbeResult{Reason: sanitizeHashCheckMessage(err.Error())}
+	}
+	probe := probeDirectPeer(ctx, directPeer, wrapKey, normalizeObfsMode(obfsMode), timeout)
+	if !probe.OK && strings.TrimSpace(probe.Reason) == "" {
+		probe.Reason = "probe_timeout"
+	}
+	return probe
+}
+
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
@@ -479,16 +501,30 @@ func main() {
 		fmt.Println("ELEVATION_REQUIRED|wintun")
 		os.Exit(exitElevationRequired)
 	}
+	fatalPingOrLog := func(logMsg, pingReason string) {
+		if *pingOnly {
+			log.Println(logMsg)
+			fmt.Printf("PING_ERROR|%s\n", sanitizeHashCheckMessage(pingReason))
+			os.Exit(1)
+		}
+		log.Fatal(logMsg)
+	}
 	// Data-ключ шифрования дискового кэша TURN-кредов (передаёт приложение;
 	// сам ключ хранится на устройстве только в AndroidKeyStore-шифрованном виде).
 	if rawKey := strings.TrimSpace(*vkCredsCacheKey); rawKey != "" {
 		if err := setCredsCacheKey(rawKey); err != nil {
-			log.Fatalf("[КЛИЕНТ] Некорректный -vk-creds-cache-key: %v", err)
+			fatalPingOrLog(
+				fmt.Sprintf("[КЛИЕНТ] Некорректный -vk-creds-cache-key: %v", err),
+				fmt.Sprintf("некорректный -vk-creds-cache-key: %v", err),
+			)
 		}
 	}
 	if rawAccKey := strings.TrimSpace(os.Getenv(accountsEnvKeyName)); rawAccKey != "" {
 		if err := setLocalAccountsKeyHex(rawAccKey); err != nil {
-			log.Fatalf("[КЛИЕНТ] Некорректный %s: %v", accountsEnvKeyName, err)
+			fatalPingOrLog(
+				fmt.Sprintf("[КЛИЕНТ] Некорректный %s: %v", accountsEnvKeyName, err),
+				fmt.Sprintf("некорректный %s: %v", accountsEnvKeyName, err),
+			)
 		}
 	}
 	accCfg := localAccountsConfig{
@@ -524,7 +560,10 @@ func main() {
 	activeVkAnonPath := setVkAnonPath(*vkAnonPath)
 
 	if err := loadVkCredsFile(*vkCredsFile); err != nil {
-		log.Fatalf("[КЛИЕНТ] Ошибка чтения vk-creds-file: %v", err)
+		fatalPingOrLog(
+			fmt.Sprintf("[КЛИЕНТ] Ошибка чтения vk-creds-file: %v", err),
+			fmt.Sprintf("ошибка чтения vk-creds-file: %v", err),
+		)
 	}
 
 	// Креды из подписки (cred-minter): готовые TURN-креды по HTTP, без
@@ -612,6 +651,25 @@ func main() {
 			Hashes:   ParseHashes(*vkHash),
 		}))
 	}
+	if *pingOnly && *directOnly {
+		probe := runDirectPingProbe(ctx, *peerAddr, *connPassword, *obfsMode, 2*time.Second)
+		if probe.OK {
+			fmt.Printf("PING_RESULT|%d\n", probe.RTTMs)
+			os.Exit(0)
+		}
+		fmt.Printf("PING_ERROR|%s\n", sanitizeHashCheckMessage(probe.Reason))
+		os.Exit(1)
+	}
+
+	if *pingOnly && *bsAuto {
+		probe := runDirectPingProbe(ctx, *peerAddr, *connPassword, *obfsMode, 1200*time.Millisecond)
+		if probe.OK {
+			fmt.Printf("PING_RESULT|%d\n", probe.RTTMs)
+			os.Exit(0)
+		}
+		log.Printf("[БС-АВТО] Быстрый прямой пинг не ответил (%s) — переходим на TURN-пинг", probe.Reason)
+	}
+
 	if *directOnly && !*checkHashes && !*diagOnly && !*pingOnly &&
 		strings.TrimSpace(*peerAddr) != "" && strings.TrimSpace(*connPassword) != "" {
 		directPeer, directPeerErr := net.ResolveUDPAddr("udp", *peerAddr)
@@ -756,9 +814,9 @@ func main() {
 			}
 			if !usedPriorityAcc {
 				initialAttempts := remoteCredsInitialAttempts
-				if credsAutonomousFallbackEnabled && strings.TrimSpace(*vkHash) == "" {
-					// При включённом автономном резерве не ждём 42 с, если минтер сразу
-					// таймаутит по ТСПУ/БС — одна попытка и мгновенный переход на резерв.
+				if (*pingOnly || credsAutonomousFallbackEnabled) && strings.TrimSpace(*vkHash) == "" {
+					// При -ping-only или включённом автономном резерве не ждём 42 с,
+					// если минтер сразу таймаутит по ТСПУ/БС — одна попытка.
 					initialAttempts = 1
 				}
 				initialCtx, initialCancel := context.WithTimeout(ctx, remoteCredsInitialTimeout)
@@ -782,7 +840,7 @@ func main() {
 					log.Printf("[КЛИЕНТ] Автономное получение кредов не удалось: %v", fbErr)
 				}
 			}
-			if fetchErr != nil && strings.TrimSpace(*vkHash) == "" && credsStartupRetryEnabled {
+			if fetchErr != nil && strings.TrimSpace(*vkHash) == "" && credsStartupRetryEnabled && !*pingOnly {
 				// Живучесть: временный сбой минтера не убивает движок сразу —
 				// повторяем по плану (маркеры CREDS_RETRY), общий лимит ≤ 5 мин.
 				codes2, n2, retryErr := retryStartupRemoteCreds(ctx, remoteCfg, fetchErr)
@@ -804,6 +862,11 @@ func main() {
 						fmt.Printf("CREDS_UNAVAILABLE|%s|%d|%s\n", stage, ms, reason)
 					} else {
 						fmt.Printf("CREDS_UNAVAILABLE|%s\n", reason)
+					}
+					if *pingOnly {
+						log.Printf("[КЛИЕНТ] Не удалось получить креды из подписки: %v", fetchErr)
+						fmt.Printf("PING_ERROR|%s\n", reason)
+						os.Exit(1)
 					}
 					log.Fatalf("[КЛИЕНТ] Не удалось получить креды из подписки: %v", fetchErr)
 				}
@@ -893,6 +956,11 @@ func main() {
 					}
 				}
 				fmt.Printf("CREDS_UNAVAILABLE|%s\n", reason)
+				if *pingOnly {
+					log.Printf("[КЛИЕНТ] %s: %v", reason, fbErr)
+					fmt.Printf("PING_ERROR|%s\n", sanitizeHashCheckMessage(reason))
+					os.Exit(1)
+				}
 				log.Fatalf("[КЛИЕНТ] %s: %v", reason, fbErr)
 			}
 			localAutonomousCredsActive.Store(true)
@@ -917,26 +985,35 @@ func main() {
 	}
 
 	if *peerAddr == "" || *vkHash == "" {
-		log.Fatal("[КЛИЕНТ] Нужны -peer и -vk")
+		fatalPingOrLog("[КЛИЕНТ] Нужны -peer и -vk", "не заданы -peer или -vk (нет кредов)")
 	}
 
 	peer, err := net.ResolveUDPAddr("udp", *peerAddr)
 	if err != nil {
-		log.Fatalf("[КЛИЕНТ] Ошибка разбора пира: %v", err)
+		fatalPingOrLog(
+			fmt.Sprintf("[КЛИЕНТ] Ошибка разбора пира: %v", err),
+			fmt.Sprintf("ошибка разбора пира: %v", err),
+		)
 	}
 
 	if len(hashes) == 0 {
-		log.Fatal("[КЛИЕНТ] Нет хешей VK")
+		fatalPingOrLog("[КЛИЕНТ] Нет хешей VK", "нет хешей VK")
 	}
 
 	if *connPassword == "" {
-		log.Fatal("[КЛИЕНТ] Нужен -password: WRAP ключ теперь выводится из пароля подключения")
+		fatalPingOrLog(
+			"[КЛИЕНТ] Нужен -password: WRAP ключ теперь выводится из пароля подключения",
+			"нужен пароль подключения",
+		)
 	}
 
 	// WRAP key
 	wrapKey, err := deriveWrapKey(*connPassword)
 	if err != nil {
-		log.Fatalf("[КЛИЕНТ] WRAP key derive: %v", err)
+		fatalPingOrLog(
+			fmt.Sprintf("[КЛИЕНТ] WRAP key derive: %v", err),
+			fmt.Sprintf("ошибка ключа: %v", err),
+		)
 	}
 
 	// Лимит воркеров: 27 на хеш × 6 хешей (SettingsStore.MAX_TOTAL_WORKERS).

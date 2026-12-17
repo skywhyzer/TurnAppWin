@@ -147,6 +147,30 @@ Allowed values:
 }
 ```
 
+### `DiagCheck`
+```json
+{
+  "id": "elevation",
+  "title": "Права администратора",
+  "status": "ok",
+  "detail": "Запущено с правами администратора (WinTUN доступен)",
+  "duration_ms": 1
+}
+```
+Allowed `status` values: `"running"` | `"ok"` | `"warn"` | `"fail"`.
+
+### `DiagReport`
+```json
+{
+  "checks": [],
+  "summary": "Все проверки пройдены успешно",
+  "passed": 4,
+  "warnings": 0,
+  "failed": 0,
+  "total_ms": 3420
+}
+```
+
 ---
 
 ## 2. Commands (`invoke(name, args)`)
@@ -165,6 +189,7 @@ Allowed values:
 | `delete_server` | `{ serverId: string }` | `void` |
 | `ping_server` | `{ serverId: string }` | `PingResultDto` |
 | `ping_all_servers` | `{}` | `PingResultDto[]` |
+| `run_diagnostics` | `{ serverId?: string \| null }` | `DiagReport` |
 | `add_subscription` | `{ url: string, name?: string \| null }` | `ImportResult` |
 | `refresh_subscription` | `{ subscriptionId: string }` | `ImportResult` |
 | `refresh_all_subscriptions` | `{}` | `ImportResult[]` |
@@ -183,3 +208,5 @@ Allowed values:
 | `stats-updated` | `TunnelStats` | Fired on each `[СТАТИСТИКА]` line from `turnplus-engine.exe` |
 | `log-added` | `LogEntry` | Fired when a new log line is appended |
 | `creds-updated` | `CredsStatus` | Fired when TURN credentials refresh starts, succeeds, or fails |
+| `server-ping-updated` | `PingResultDto` | Fired as soon as an individual server ping finishes (including during `ping_all_servers`) |
+| `diag-progress` | `DiagCheck` | Fired during `run_diagnostics` when each check starts (`"running"`) and completes (`"ok"` / `"warn"` / `"fail"`) |

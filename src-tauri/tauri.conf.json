@@ -12,12 +12,13 @@
       {
         "label": "main",
         "title": "TURNPLUS",
-        "width": 820,
-        "height": 500,
-        "minWidth": 720,
-        "minHeight": 440,
-        "resizable": true,
+        "width": 760,
+        "height": 470,
+        "resizable": false,
+        "maximizable": false,
+        "fullscreen": false,
         "center": true,
+        "theme": "Dark",
         "backgroundColor": "#0B1020"
       }
     ],

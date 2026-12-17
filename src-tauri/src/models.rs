@@ -215,6 +215,26 @@ pub struct PingResultDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagCheck {
+    pub id: String,
+    pub title: String,
+    /// `"running"` | `"ok"` | `"warn"` | `"fail"`
+    pub status: String,
+    pub detail: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagReport {
+    pub checks: Vec<DiagCheck>,
+    pub summary: String,
+    pub passed: usize,
+    pub warnings: usize,
+    pub failed: usize,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub is_elevated: bool,
     pub engine_version: String,

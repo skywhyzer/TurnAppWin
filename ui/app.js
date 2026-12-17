@@ -258,20 +258,108 @@
 
       case 'ping_server': {
         const srv = mockState.servers.find((s) => s.id === args.serverId);
-        if (!srv) return { server_id: args.serverId, latency_ms: null, error: 'Сервер не найден' };
+        if (!srv) {
+          const errDto = { server_id: args.serverId, latency_ms: null, error: 'Сервер не найден' };
+          emitMockEvent('server-ping-updated', errDto);
+          return errDto;
+        }
         const latency = Math.floor(Math.random() * 210 + 25);
         srv.latency_ms = latency;
         srv.last_error = null;
-        return { server_id: srv.id, latency_ms: latency, error: null };
+        const dto = { server_id: srv.id, latency_ms: latency, error: null };
+        emitMockEvent('server-ping-updated', dto);
+        return dto;
       }
 
       case 'ping_all_servers': {
-        return mockState.servers.map((srv) => {
+        const results = [];
+        for (const srv of mockState.servers) {
+          await new Promise((r) => setTimeout(r, 90));
           const latency = Math.floor(Math.random() * 240 + 22);
           srv.latency_ms = latency;
           srv.last_error = null;
-          return { server_id: srv.id, latency_ms: latency, error: null };
-        });
+          const dto = { server_id: srv.id, latency_ms: latency, error: null };
+          emitMockEvent('server-ping-updated', dto);
+          results.push(dto);
+        }
+        return results;
+      }
+
+      case 'run_diagnostics': {
+        const srv = args.serverId ? mockState.servers.find((s) => s.id === args.serverId) : null;
+        const steps = [
+          {
+            id: 'admin',
+            title: 'Права администратора и WinTUN',
+            status: mockState.is_elevated ? 'ok' : 'warn',
+            detail: mockState.is_elevated ? 'Запущено с правами администратора' : 'Нет прав администратора (нужны для WinTUN)',
+            duration_ms: 14,
+          },
+          {
+            id: 'engine',
+            title: 'Движок turnplus-engine',
+            status: mockState.engine_found ? 'ok' : 'fail',
+            detail: mockState.engine_found ? `Найден (${mockState.engine_version})` : 'Файл движка не найден',
+            duration_ms: 28,
+          },
+          {
+            id: 'creds',
+            title: 'Локальные TURN-креды',
+            status: mockState.creds.sets > 0 ? 'ok' : 'warn',
+            detail: mockState.creds.sets > 0
+              ? `Активно наборов: ${mockState.creds.sets}, источник: ${mockState.creds.source || 'local'}`
+              : 'Креды отсутствуют — обновите их перед подключением',
+            duration_ms: 42,
+          },
+          {
+            id: 'dns',
+            title: 'DNS-резолвинг и маршрут',
+            status: 'ok',
+            detail: `Резолвер ${mockState.settings.go_dns}, транспорт ${mockState.settings.turn_transport.toUpperCase()}`,
+            duration_ms: 63,
+          },
+          srv
+            ? {
+                id: 'server',
+                title: `Сервер: ${srv.name || srv.peer}`,
+                status: 'ok',
+                detail: `TCP/UDP handshake успешен (${srv.peer})`,
+                duration_ms: srv.latency_ms || 48,
+              }
+            : {
+                id: 'server',
+                title: 'Проверка удалённого сервера',
+                status: 'warn',
+                detail: 'Сервер не выбран — проверены только система и креды',
+                duration_ms: 1,
+              },
+        ];
+
+        const finalChecks = [];
+        for (const step of steps) {
+          emitMockEvent('diag-progress', {
+            id: step.id,
+            title: step.title,
+            status: 'running',
+            detail: 'Выполняется проверка...',
+            duration_ms: null,
+          });
+          await new Promise((r) => setTimeout(r, 180));
+          emitMockEvent('diag-progress', step);
+          finalChecks.push(step);
+        }
+
+        const passed = finalChecks.filter((c) => c.status === 'ok').length;
+        const warnings = finalChecks.filter((c) => c.status === 'warn').length;
+        const failed = finalChecks.filter((c) => c.status === 'fail').length;
+        const total_ms = finalChecks.reduce((acc, c) => acc + (Number(c.duration_ms) || 0), 0);
+        const summary = failed > 0
+          ? 'Обнаружены критические проблемы'
+          : warnings > 0
+            ? 'Готово с предупреждениями'
+            : 'Все проверки пройдены успешно';
+
+        return { checks: finalChecks, summary, passed, warnings, failed, total_ms };
       }
 
       case 'add_subscription': {
@@ -370,13 +458,19 @@
     refreshingSubIds: new Set(),
     refreshingCreds: false,
     uptimeConnectedSinceMs: null,
+    diag: {
+      running: false,
+      checks: [],
+      report: null,
+      error: null,
+    },
   };
 
   // ═══ DOM REFS ═══
   const $ = (id) => document.getElementById(id);
 
   const dom = {
-    brandDot: $('brandDot'),
+    brandLogo: $('brandLogo'),
     engineVersion: $('engineVersion'),
     adminBadge: $('adminBadge'),
 
@@ -402,6 +496,7 @@
     credsDot: $('credsDot'),
     credsText: $('credsText'),
     refreshCredsBtn: $('refreshCredsBtn'),
+    refreshCredsLabel: $('refreshCredsLabel'),
 
     navTabs: document.querySelectorAll('.nav-tab'),
     tabViews: document.querySelectorAll('.tab-view'),
@@ -425,6 +520,15 @@
     copyLogsBtn: $('copyLogsBtn'),
     clearLogsBtn: $('clearLogsBtn'),
     logsTerminal: $('logsTerminal'),
+
+    diagServerLabel: $('diagServerLabel'),
+    runDiagBtn: $('runDiagBtn'),
+    runDiagLabel: $('runDiagLabel'),
+    copyDiagBtn: $('copyDiagBtn'),
+    emptyRunDiagBtn: $('emptyRunDiagBtn'),
+    diagSummary: $('diagSummary'),
+    diagList: $('diagList'),
+    diagEmpty: $('diagEmpty'),
 
     settingsSavedBadge: $('settingsSavedBadge'),
     tunnelModeSegmented: $('tunnelModeSegmented'),
@@ -476,23 +580,77 @@
     return d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) + ' ' + d.toTimeString().slice(0, 5);
   }
 
-  function countryToBadge(code) {
-    if (!code) return '🌐';
-    const raw = String(code).trim();
-    if (raw.length === 2 && /^[A-Za-z]{2}$/.test(raw)) return raw.toUpperCase();
-    return raw || '🌐';
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  const FLAG_BODIES = {
+    DE: '<rect width="22" height="5.33" fill="#000"/><rect y="5.33" width="22" height="5.34" fill="#DD0000"/><rect y="10.67" width="22" height="5.33" fill="#FFCE00"/>',
+    FI: '<rect width="22" height="16" fill="#FFF"/><rect x="6" width="3.5" height="16" fill="#003580"/><rect y="6.25" width="22" height="3.5" fill="#003580"/>',
+    PL: '<rect width="22" height="8" fill="#FFF"/><rect y="8" width="22" height="8" fill="#DC143C"/>',
+    SE: '<rect width="22" height="16" fill="#006AA7"/><rect x="6" width="3.2" height="16" fill="#FECC00"/><rect y="6.4" width="22" height="3.2" fill="#FECC00"/>',
+    NL: '<rect width="22" height="5.33" fill="#AE1C28"/><rect y="5.33" width="22" height="5.34" fill="#FFF"/><rect y="10.67" width="22" height="5.33" fill="#21468B"/>',
+    US: '<rect width="22" height="16" fill="#FFF"/><path fill="#B22234" d="M0,0h22v1.6H0zm0,3.2h22v1.6H0zm0,3.2h22v1.6H0zm0,3.2h22v1.6H0zm0,3.2h22v1.6H0z"/><rect width="10" height="8.8" fill="#3C3B6E"/><g fill="#FFF"><circle cx="2" cy="2" r="0.65"/><circle cx="5" cy="2" r="0.65"/><circle cx="8" cy="2" r="0.65"/><circle cx="3.5" cy="4.4" r="0.65"/><circle cx="6.5" cy="4.4" r="0.65"/><circle cx="2" cy="6.8" r="0.65"/><circle cx="5" cy="6.8" r="0.65"/><circle cx="8" cy="6.8" r="0.65"/></g>',
+    GB: '<rect width="22" height="16" fill="#012169"/><path d="M0,0L22,16M22,0L0,16" stroke="#FFF" stroke-width="2.8"/><path d="M0,0L22,16M22,0L0,16" stroke="#C8102E" stroke-width="1.3"/><path d="M11,0V16M0,8H22" stroke="#FFF" stroke-width="4.4"/><path d="M11,0V16M0,8H22" stroke="#C8102E" stroke-width="2.6"/>',
+    FR: '<rect width="7.33" height="16" fill="#002395"/><rect x="7.33" width="7.34" height="16" fill="#FFF"/><rect x="14.67" width="7.33" height="16" fill="#ED2939"/>',
+    TR: '<rect width="22" height="16" fill="#E30A17"/><circle cx="8.6" cy="8" r="4.1" fill="#FFF"/><circle cx="9.8" cy="8" r="3.3" fill="#E30A17"/><polygon points="13.8,6.2 14.3,7.5 15.6,7.5 14.6,8.3 15,9.6 13.8,8.8 12.6,9.6 13,8.3 12,7.5 13.3,7.5" fill="#FFF"/>',
+    KZ: '<rect width="22" height="16" fill="#00AFCA"/><rect x="1.6" y="1.5" width="1.6" height="13" rx="0.6" fill="#FEC50C"/><circle cx="12" cy="8" r="3.2" fill="#FEC50C"/>',
+    RU: '<rect width="22" height="5.33" fill="#FFF"/><rect y="5.33" width="22" height="5.34" fill="#0039A6"/><rect y="10.67" width="22" height="5.33" fill="#D52B1E"/>',
+    UA: '<rect width="22" height="8" fill="#0057B7"/><rect y="8" width="22" height="8" fill="#FFD700"/>',
+    CH: '<rect width="22" height="16" fill="#DA291C"/><rect x="9.3" y="3.2" width="3.4" height="9.6" fill="#FFF"/><rect x="6.2" y="6.3" width="9.6" height="3.4" fill="#FFF"/>',
+    AT: '<rect width="22" height="5.33" fill="#ED2939"/><rect y="5.33" width="22" height="5.34" fill="#FFF"/><rect y="10.67" width="22" height="5.33" fill="#ED2939"/>',
+    CZ: '<rect width="22" height="8" fill="#FFF"/><rect y="8" width="22" height="8" fill="#D7141A"/><polygon points="0,0 10.5,8 0,16" fill="#11457E"/>',
+    LV: '<rect width="22" height="16" fill="#9E3039"/><rect y="6.4" width="22" height="3.2" fill="#FFF"/>',
+    LT: '<rect width="22" height="5.33" fill="#FDB913"/><rect y="5.33" width="22" height="5.34" fill="#006A44"/><rect y="10.67" width="22" height="5.33" fill="#C1272D"/>',
+    EE: '<rect width="22" height="5.33" fill="#0072CE"/><rect y="5.33" width="22" height="5.34" fill="#000"/><rect y="10.67" width="22" height="5.33" fill="#FFF"/>',
+    JP: '<rect width="22" height="16" fill="#FFF"/><circle cx="11" cy="8" r="4.4" fill="#BC002D"/>',
+    SG: '<rect width="22" height="8" fill="#EF3340"/><rect y="8" width="22" height="8" fill="#FFF"/><circle cx="5.2" cy="4" r="2.4" fill="#FFF"/><circle cx="6.2" cy="4" r="2.1" fill="#EF3340"/><circle cx="7.8" cy="2.6" r="0.55" fill="#FFF"/><circle cx="9.2" cy="3.6" r="0.55" fill="#FFF"/><circle cx="8.7" cy="5.2" r="0.55" fill="#FFF"/><circle cx="6.9" cy="5.2" r="0.55" fill="#FFF"/>',
+    CA: '<rect width="5.5" height="16" fill="#FF0000"/><rect x="5.5" width="11" height="16" fill="#FFF"/><rect x="16.5" width="5.5" height="16" fill="#FF0000"/><path fill="#FF0000" d="M11,3.2l1.1,2.2 1.9,-0.6 -0.7,2 1.8,0.8 -1.8,0.9 0.5,1.5 -1.4,-0.3 -0.4,2.5 -0.4,-2.5 -1.4,0.3 0.5,-1.5 -1.8,-0.9 1.8,-0.8 -0.7,-2 1.9,0.6z"/>',
+    ES: '<rect width="22" height="4" fill="#AA151B"/><rect y="4" width="22" height="8" fill="#F1BF00"/><rect y="12" width="22" height="4" fill="#AA151B"/><rect x="4.5" y="5.5" width="2.8" height="4.4" rx="1.2" fill="#AA151B"/>',
+    IT: '<rect width="7.33" height="16" fill="#009246"/><rect x="7.33" width="7.34" height="16" fill="#FFF"/><rect x="14.67" width="7.33" height="16" fill="#CE2B37"/>',
+    NO: '<rect width="22" height="16" fill="#BA0C2F"/><rect x="5.8" width="4" height="16" fill="#FFF"/><rect y="6" width="22" height="4" fill="#FFF"/><rect x="6.8" width="2" height="16" fill="#00205B"/><rect y="7" width="22" height="2" fill="#00205B"/>',
+    DK: '<rect width="22" height="16" fill="#C8102E"/><rect x="6" width="2.6" height="16" fill="#FFF"/><rect y="6.7" width="22" height="2.6" fill="#FFF"/>',
+    BE: '<rect width="7.33" height="16" fill="#000"/><rect x="7.33" width="7.34" height="16" fill="#FAE042"/><rect x="14.67" width="7.33" height="16" fill="#ED2939"/>',
+    IE: '<rect width="7.33" height="16" fill="#169B62"/><rect x="7.33" width="7.34" height="16" fill="#FFF"/><rect x="14.67" width="7.33" height="16" fill="#FF883E"/>',
+    RO: '<rect width="7.33" height="16" fill="#002B7F"/><rect x="7.33" width="7.34" height="16" fill="#FCD116"/><rect x="14.67" width="7.33" height="16" fill="#CE1126"/>',
+    BG: '<rect width="22" height="5.33" fill="#FFF"/><rect y="5.33" width="22" height="5.34" fill="#00966E"/><rect y="10.67" width="22" height="5.33" fill="#D62612"/>',
+    HK: '<rect width="22" height="16" fill="#DE2910"/><g fill="#FFF" transform="translate(11,8)"><circle cy="-2.5" r="1.4"/><circle cx="2.4" cy="-0.8" r="1.4"/><circle cx="1.5" cy="2.1" r="1.4"/><circle cx="-1.5" cy="2.1" r="1.4"/><circle cx="-2.4" cy="-0.8" r="1.4"/><circle r="1" fill="#DE2910"/></g>',
+    KR: '<rect width="22" height="16" fill="#FFF"/><circle cx="11" cy="8" r="3.8" fill="#CD2E3A"/><path d="M11,8a1.9,1.9 0 0 1 -3.8,0a3.8,3.8 0 0 0 7.6,0a1.9,1.9 0 0 1 -3.8,0z" fill="#0047A0"/><g stroke="#000" stroke-width="1.1"><path d="M4.5,4.2L6.8,2.4M5.4,5.2L7.7,3.4M15.2,2.4L17.5,4.2M14.3,3.4L16.6,5.2M4.5,11.8L6.8,13.6M5.4,10.8L7.7,12.6M15.2,13.6L17.5,11.8M14.3,12.6L16.6,10.8"/></g>',
+    AE: '<rect x="5.5" width="16.5" height="5.33" fill="#00732F"/><rect x="5.5" y="5.33" width="16.5" height="5.34" fill="#FFF"/><rect x="5.5" y="10.67" width="16.5" height="5.33" fill="#000"/><rect width="5.5" height="16" fill="#FF0000"/>',
+    IL: '<rect width="22" height="16" fill="#FFF"/><rect y="2" width="22" height="2.2" fill="#0038B8"/><rect y="11.8" width="22" height="2.2" fill="#0038B8"/><polygon points="11,5.2 13.4,9.6 8.6,9.6" fill="none" stroke="#0038B8" stroke-width="0.9"/><polygon points="11,10.8 13.4,6.4 8.6,6.4" fill="none" stroke="#0038B8" stroke-width="0.9"/>',
+    MD: '<rect width="7.33" height="16" fill="#0046AE"/><rect x="7.33" width="7.34" height="16" fill="#FFD200"/><rect x="14.67" width="7.33" height="16" fill="#CC092F"/><rect x="9.6" y="5.8" width="2.8" height="4.4" rx="0.8" fill="#7A4B1E"/>',
+    GE: '<rect width="22" height="16" fill="#FFF"/><rect x="9.4" width="3.2" height="16" fill="#FF0000"/><rect y="6.4" width="22" height="3.2" fill="#FF0000"/><g fill="#FF0000"><rect x="4" y="2.2" width="1.2" height="2.6"/><rect x="3.3" y="2.9" width="2.6" height="1.2"/><rect x="16.8" y="2.2" width="1.2" height="2.6"/><rect x="16.1" y="2.9" width="2.6" height="1.2"/><rect x="4" y="11.2" width="1.2" height="2.6"/><rect x="3.3" y="11.9" width="2.6" height="1.2"/><rect x="16.8" y="11.2" width="1.2" height="2.6"/><rect x="16.1" y="11.9" width="2.6" height="1.2"/></g>',
+    AM: '<rect width="22" height="5.33" fill="#D90012"/><rect y="5.33" width="22" height="5.34" fill="#0033A0"/><rect y="10.67" width="22" height="5.33" fill="#F2A800"/>',
+    BR: '<rect width="22" height="16" fill="#009C3B"/><polygon points="11,2.2 19.5,8 11,13.8 2.5,8" fill="#FFDF00"/><circle cx="11" cy="8" r="3.4" fill="#002776"/><path d="M7.9,7.4c2,-0.8 4.2,-0.3 6.2,1.1" fill="none" stroke="#FFF" stroke-width="0.8"/>',
+    IN: '<rect width="22" height="5.33" fill="#FF9933"/><rect y="5.33" width="22" height="5.34" fill="#FFF"/><rect y="10.67" width="22" height="5.33" fill="#138808"/><circle cx="11" cy="8" r="2" fill="none" stroke="#000080" stroke-width="0.9"/><circle cx="11" cy="8" r="0.6" fill="#000080"/>',
+    AU: '<rect width="22" height="16" fill="#00008B"/><rect width="10" height="8" fill="#012169"/><path d="M0,0L10,8M10,0L0,8" stroke="#FFF" stroke-width="1.4"/><path d="M5,0V8M0,4H10" stroke="#FFF" stroke-width="2.2"/><path d="M5,0V8M0,4H10" stroke="#C8102E" stroke-width="1.2"/><g fill="#FFF"><circle cx="5" cy="12" r="1.2"/><circle cx="16.5" cy="4" r="0.8"/><circle cx="14.2" cy="7.5" r="0.8"/><circle cx="18.8" cy="7" r="0.8"/><circle cx="16.8" cy="11.5" r="0.9"/><circle cx="18" cy="9" r="0.55"/></g>',
+  };
+
+  const GLOBE_SVG_BODY =
+    '<rect width="22" height="16" fill="#16213B"/><g fill="none" stroke="#8A93A8" stroke-width="1.2"><circle cx="11" cy="8" r="5.2"/><ellipse cx="11" cy="8" rx="2.4" ry="5.2"/><line x1="5.8" y1="8" x2="16.2" y2="8"/></g>';
+
+  function renderFlagSvg(code) {
+    let key = String(code || '').trim().toUpperCase();
+    if (key === 'UK') key = 'GB';
+    const body = FLAG_BODIES[key] || GLOBE_SVG_BODY;
+    return `<svg viewBox="0 0 22 16" width="22" height="16" aria-hidden="true">${body}</svg>`;
   }
 
   function getPingInfo(server) {
     if (server?.last_error) {
-      return { text: 'ERR', cls: 'ping-bad', title: server.last_error };
+      return { text: 'Ошибка', cls: 'ping-bad', title: String(server.last_error) };
     }
     const val = server?.latency_ms;
     if (val === null || val === undefined || Number.isNaN(Number(val))) {
       return { text: '—', cls: 'ping-none', title: '' };
     }
     const ms = Math.round(Number(val));
-    if (ms < 0) return { text: 'ERR', cls: 'ping-bad', title: '' };
+    if (ms < 0) return { text: 'Ошибка', cls: 'ping-bad', title: '' };
     if (ms < 100) return { text: ms + ' ms', cls: 'ping-good', title: '' };
     if (ms < 250) return { text: ms + ' ms', cls: 'ping-med', title: '' };
     return { text: ms + ' ms', cls: 'ping-bad', title: '' };
@@ -585,7 +743,7 @@
 
     dom.statusCard.dataset.state = uiState;
     dom.powerBtn.dataset.state = uiState;
-    dom.brandDot.className = 'brand-dot' + (uiState !== 'disconnected' ? ' ' + uiState : '');
+    dom.brandLogo.className = 'brand-logo' + (uiState !== 'disconnected' ? ' ' + uiState : '');
 
     if (status === 'connected') {
       dom.statusText.textContent = 'Подключено';
@@ -643,8 +801,9 @@
 
   function renderSelectedServer() {
     const srv = state.servers.find((s) => s.id === state.selectedServerId);
+    renderDiagnosticsHeader();
     if (!srv) {
-      dom.selectedServerFlag.textContent = '🌐';
+      dom.selectedServerFlag.innerHTML = renderFlagSvg(null);
       dom.selectedServerName.textContent = 'Сервер не выбран';
       dom.selectedServerSub.textContent = state.servers.length ? 'Выберите сервер справа' : 'Добавьте сервер или подписку';
       dom.selectedServerPing.textContent = '—';
@@ -653,13 +812,19 @@
       return;
     }
 
-    dom.selectedServerFlag.textContent = countryToBadge(srv.country_code);
+    dom.selectedServerFlag.innerHTML = renderFlagSvg(srv.country_code);
     dom.selectedServerName.textContent = srv.name || srv.peer || srv.id;
     dom.selectedServerSub.textContent = srv.peer || '';
-    const ping = getPingInfo(srv);
-    dom.selectedServerPing.textContent = ping.text;
-    dom.selectedServerPing.className = 'ping-pill ' + ping.cls;
-    dom.selectedServerPing.title = ping.title;
+    if (state.pingingIds.has(srv.id)) {
+      dom.selectedServerPing.className = 'ping-pill ping-none';
+      dom.selectedServerPing.innerHTML = '<span class="mini-spinner" aria-hidden="true"></span><span>…</span>';
+      dom.selectedServerPing.title = 'Измерение пинга...';
+    } else {
+      const ping = getPingInfo(srv);
+      dom.selectedServerPing.textContent = ping.text;
+      dom.selectedServerPing.className = 'ping-pill ' + ping.cls;
+      dom.selectedServerPing.title = ping.title;
+    }
   }
 
   function renderStats() {
@@ -676,8 +841,10 @@
     const isRefreshing = Boolean(c.refreshing || state.refreshingCreds);
     dom.refreshCredsBtn.classList.toggle('spinning', isRefreshing);
     dom.refreshCredsBtn.disabled = isRefreshing;
+    dom.refreshCredsLabel.textContent = isRefreshing ? 'Обновл…' : 'Обновить';
 
     if (isRefreshing) {
+      dom.refreshCredsBtn.classList.remove('needs-refresh');
       dom.credsDot.className = 'creds-dot warn';
       dom.credsText.textContent = 'Креды: обновление...';
       dom.credsText.title = '';
@@ -685,6 +852,7 @@
     }
 
     if (c.last_error) {
+      dom.refreshCredsBtn.classList.add('needs-refresh');
       dom.credsDot.className = 'creds-dot error';
       dom.credsText.textContent = 'Креды: ошибка';
       dom.credsText.title = c.last_error;
@@ -695,26 +863,30 @@
       if (c.min_expires_at_ms) {
         const remainSec = Math.floor((c.min_expires_at_ms - Date.now()) / 1000);
         if (remainSec <= 0) {
+          dom.refreshCredsBtn.classList.add('needs-refresh');
           dom.credsDot.className = 'creds-dot warn';
           dom.credsText.textContent = 'Креды: истекли';
           dom.credsText.title = 'Нажмите обновить';
           return;
         }
         const mins = Math.max(1, Math.round(remainSec / 60));
+        dom.refreshCredsBtn.classList.remove('needs-refresh');
         dom.credsDot.className = 'creds-dot ok';
         dom.credsText.textContent = `Креды: OK (${mins}м)`;
         dom.credsText.title = `Наборов: ${c.sets}, источник: ${c.source || 'локально'}`;
         return;
       }
+      dom.refreshCredsBtn.classList.remove('needs-refresh');
       dom.credsDot.className = 'creds-dot ok';
       dom.credsText.textContent = `Креды: OK (${c.sets})`;
       dom.credsText.title = c.source ? `Источник: ${c.source}` : '';
       return;
     }
 
+    dom.refreshCredsBtn.classList.add('needs-refresh');
     dom.credsDot.className = 'creds-dot';
     dom.credsText.textContent = 'Креды: нет';
-    dom.credsText.title = '';
+    dom.credsText.title = 'Нажмите обновить';
   }
 
   function renderServerChips() {
@@ -785,7 +957,7 @@
 
       const flag = document.createElement('span');
       flag.className = 'server-flag';
-      flag.textContent = countryToBadge(srv.country_code);
+      flag.innerHTML = renderFlagSvg(srv.country_code);
 
       const main = document.createElement('div');
       main.className = 'server-main';
@@ -814,9 +986,15 @@
       right.className = 'server-right';
 
       const pingPill = document.createElement('span');
-      pingPill.className = 'ping-pill ' + (isPinging ? 'ping-none' : ping.cls);
-      pingPill.textContent = isPinging ? '...' : ping.text;
-      if (ping.title) pingPill.title = ping.title;
+      if (isPinging) {
+        pingPill.className = 'ping-pill ping-none';
+        pingPill.innerHTML = '<span class="mini-spinner" aria-hidden="true"></span><span>…</span>';
+        pingPill.title = 'Измерение пинга...';
+      } else {
+        pingPill.className = 'ping-pill ' + ping.cls;
+        pingPill.textContent = ping.text;
+        if (ping.title) pingPill.setAttribute('title', ping.title);
+      }
 
       const pingBtn = document.createElement('button');
       pingBtn.type = 'button';
@@ -1033,6 +1211,114 @@
     dom.minimizeToTrayToggle.checked = Boolean(s.minimize_to_tray);
   }
 
+  function renderDiagnosticsHeader() {
+    if (!dom.diagServerLabel) return;
+    const srv = state.servers.find((s) => s.id === state.selectedServerId);
+    dom.diagServerLabel.textContent = srv
+      ? `Сервер: ${srv.name || srv.peer || srv.id}`
+      : 'Без сервера — только система и креды';
+  }
+
+  function diagStatusIconSvg(status) {
+    if (status === 'running') {
+      return '<span class="mini-spinner" aria-hidden="true"></span>';
+    }
+    if (status === 'ok') {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+    }
+    if (status === 'warn') {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="8" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+    }
+    if (status === 'fail') {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="12" x2="18" y2="12"/></svg>';
+  }
+
+  function renderDiagnostics() {
+    renderDiagnosticsHeader();
+    const { running, checks, report } = state.diag;
+    const hasChecks = checks.length > 0;
+
+    dom.runDiagBtn.disabled = running;
+    dom.runDiagLabel.textContent = running ? 'Проверка…' : 'Запустить';
+    dom.copyDiagBtn.disabled = running || !hasChecks;
+
+    if (!hasChecks && !report && !running) {
+      dom.diagSummary.classList.add('hidden');
+      dom.diagList.replaceChildren();
+      dom.diagEmpty.classList.remove('hidden');
+      return;
+    }
+
+    dom.diagEmpty.classList.add('hidden');
+
+    if (report) {
+      const passed = Number(report.passed) || 0;
+      const warnings = Number(report.warnings) || 0;
+      const failed = Number(report.failed) || 0;
+      const totalMs = Number(report.total_ms) || 0;
+      const tone = failed > 0 ? 'tone-fail' : warnings > 0 ? 'tone-warn' : 'tone-ok';
+
+      dom.diagSummary.className = 'diag-summary ' + tone;
+      dom.diagSummary.innerHTML =
+        `<div class="diag-summary-text">${escapeHtml(report.summary || 'Диагностика завершена')}</div>` +
+        `<div class="diag-summary-meta">` +
+        `<span class="diag-stat-pill ok">OK: ${passed}</span>` +
+        (warnings > 0 ? `<span class="diag-stat-pill warn">Предупр.: ${warnings}</span>` : '') +
+        (failed > 0 ? `<span class="diag-stat-pill fail">Ошибок: ${failed}</span>` : '') +
+        `<span class="diag-stat-pill time">${totalMs} мс</span>` +
+        `</div>`;
+    } else {
+      dom.diagSummary.className = 'diag-summary hidden';
+      dom.diagSummary.innerHTML = '';
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const chk of checks) {
+      const status = ['running', 'ok', 'warn', 'fail'].includes(chk.status) ? chk.status : 'warn';
+      const card = document.createElement('div');
+      card.className = 'diag-card status-' + status;
+
+      const icon = document.createElement('span');
+      icon.className = 'diag-status-icon ' + status;
+      icon.innerHTML = diagStatusIconSvg(status);
+
+      const body = document.createElement('div');
+      body.className = 'diag-body';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'diag-title-row';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'diag-title';
+      titleEl.textContent = chk.title || chk.id;
+
+      const durEl = document.createElement('span');
+      durEl.className = 'diag-duration';
+      durEl.textContent = status === 'running'
+        ? '…'
+        : chk.duration_ms !== null && chk.duration_ms !== undefined
+          ? `${Math.round(Number(chk.duration_ms))} мс`
+          : '';
+
+      titleRow.append(titleEl, durEl);
+      body.appendChild(titleRow);
+
+      if (chk.detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'diag-detail';
+        detailEl.textContent = chk.detail;
+        body.appendChild(detailEl);
+      }
+
+      card.append(icon, body);
+      frag.appendChild(card);
+    }
+
+    dom.diagList.replaceChildren(frag);
+  }
+
   function renderAll() {
     renderHeader();
     renderConnection();
@@ -1042,6 +1328,7 @@
     renderServerChips();
     renderServersList();
     renderSubscriptions();
+    renderDiagnostics();
     renderSettings();
     renderLogs();
   }
@@ -1132,6 +1419,7 @@
     if (state.pingingIds.has(serverId)) return;
     state.pingingIds.add(serverId);
     renderServersList();
+    renderSelectedServer();
     try {
       const dto = await invoke('ping_server', { serverId });
       applyPingDto(dto);
@@ -1147,11 +1435,16 @@
   async function handlePingAll() {
     if (state.pingingAll || state.servers.length === 0) return;
     state.pingingAll = true;
+    state.servers.forEach((s) => state.pingingIds.add(s.id));
     renderServersList();
+    renderSelectedServer();
     try {
       const results = await invoke('ping_all_servers');
       if (Array.isArray(results)) {
-        for (const dto of results) applyPingDto(dto);
+        for (const dto of results) {
+          applyPingDto(dto);
+          if (dto?.server_id) state.pingingIds.delete(dto.server_id);
+        }
       } else {
         await refreshState();
       }
@@ -1159,6 +1452,7 @@
       showToast(extractError(err), 'error');
     } finally {
       state.pingingAll = false;
+      state.pingingIds.clear();
       renderServersList();
       renderSelectedServer();
     }
@@ -1309,6 +1603,82 @@
     }
   }
 
+  function upsertDiagCheck(check) {
+    if (!check || !check.id) return;
+    const idx = state.diag.checks.findIndex((c) => c.id === check.id);
+    if (idx >= 0) {
+      state.diag.checks[idx] = { ...state.diag.checks[idx], ...check };
+    } else {
+      state.diag.checks.push(check);
+    }
+  }
+
+  async function handleRunDiagnostics() {
+    if (state.diag.running) return;
+    state.diag.running = true;
+    state.diag.checks = [];
+    state.diag.report = null;
+    state.diag.error = null;
+    renderDiagnostics();
+    try {
+      const res = await invoke('run_diagnostics', {
+        serverId: state.selectedServerId || null,
+      });
+      if (res && typeof res === 'object') {
+        state.diag.report = res;
+        if (Array.isArray(res.checks)) {
+          state.diag.checks = res.checks;
+        }
+      }
+    } catch (err) {
+      state.diag.error = extractError(err);
+      showToast('Ошибка диагностики: ' + state.diag.error, 'error');
+    } finally {
+      state.diag.running = false;
+      renderDiagnostics();
+    }
+  }
+
+  async function copyTextToClipboard(text, successMsg) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg, 'success');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      showToast(successMsg, 'success');
+    }
+  }
+
+  async function handleCopyDiagnostics() {
+    const { checks, report } = state.diag;
+    if (!checks.length && !report) {
+      showToast('Сначала запустите диагностику');
+      return;
+    }
+    const srv = state.servers.find((s) => s.id === state.selectedServerId);
+    const lines = [
+      `TURNPLUS Диагностика (${dom.engineVersion.textContent || 'unknown'})`,
+      srv ? `Сервер: ${srv.name || srv.id} (${srv.peer || ''})` : 'Сервер: не выбран',
+    ];
+    if (report) {
+      lines.push(
+        `Итог: ${report.summary || ''} [OK=${report.passed ?? 0}, Предупр.=${report.warnings ?? 0}, Ошибок=${report.failed ?? 0}, ${report.total_ms ?? 0} мс]`
+      );
+    }
+    lines.push('');
+    for (const c of checks) {
+      const status = String(c.status || '').toUpperCase();
+      const dur = c.duration_ms != null ? ` (${Math.round(Number(c.duration_ms))} мс)` : '';
+      lines.push(`[${status}] ${c.title || c.id}${dur}${c.detail ? ' — ' + c.detail : ''}`);
+    }
+    await copyTextToClipboard(lines.join('\n'), 'Отчёт диагностики скопирован');
+  }
+
   async function handleCopyLogs() {
     const text = getFilteredLogs()
       .map((l) => [l.ts, l.level, l.source ? `[${l.source}]` : '', l.message].filter(Boolean).join(' '))
@@ -1317,18 +1687,7 @@
       showToast('Нет логов для копирования');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast('Логи скопированы', 'success');
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-      showToast('Логи скопированы', 'success');
-    }
+    await copyTextToClipboard(text, 'Логи скопированы');
   }
 
   async function handleClearLogs() {
@@ -1366,6 +1725,11 @@
 
     // Subscriptions
     dom.addSubForm.addEventListener('submit', handleAddSubscription);
+
+    // Diagnostics
+    dom.runDiagBtn.addEventListener('click', handleRunDiagnostics);
+    dom.emptyRunDiagBtn.addEventListener('click', handleRunDiagnostics);
+    dom.copyDiagBtn.addEventListener('click', handleCopyDiagnostics);
 
     // Logs
     dom.logFilterSegmented.addEventListener('click', (e) => {
@@ -1465,10 +1829,25 @@
       state.refreshingCreds = Boolean(payload.refreshing);
       renderCreds();
     });
+
+    await listen('server-ping-updated', ({ payload }) => {
+      if (!payload || !payload.server_id) return;
+      applyPingDto(payload);
+      state.pingingIds.delete(payload.server_id);
+      renderServersList();
+      renderSelectedServer();
+    });
+
+    await listen('diag-progress', ({ payload }) => {
+      if (!payload || !payload.id) return;
+      upsertDiagCheck(payload);
+      renderDiagnostics();
+    });
   }
 
   // ═══ INIT ═══
   async function init() {
+    renderSelectedServer();
     bindUIEvents();
     await bindTauriEvents();
 

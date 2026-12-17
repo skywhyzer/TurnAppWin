@@ -28,6 +28,7 @@ chrono = "0.4"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -35,7 +36,6 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [profile.release]
-panic = "abort"
 codegen-units = 1
 lto = "thin"
 opt-level = "s"
