@@ -743,7 +743,7 @@
 
     dom.statusCard.dataset.state = uiState;
     dom.powerBtn.dataset.state = uiState;
-    dom.brandLogo.className = 'brand-logo' + (uiState !== 'disconnected' ? ' ' + uiState : '');
+    dom.brandLogo.setAttribute('class', 'brand-logo' + (uiState !== 'disconnected' ? ' ' + uiState : ''));
 
     if (status === 'connected') {
       dom.statusText.textContent = 'Подключено';
