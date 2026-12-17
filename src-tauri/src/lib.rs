@@ -664,15 +664,56 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn report_startup_error(msg: &str) {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("TurnplusWin");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("startup_error.log"), msg.as_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+        let title: Vec<u16> = OsStr::new("TURNPLUS — Ошибка запуска")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let body: Vec<u16> = OsStr::new(msg)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let storage = Storage::new().expect("failed to initialize TURNPLUS storage directory");
+    let storage = match Storage::new() {
+        Ok(s) => s,
+        Err(e) => {
+            report_startup_error(&format!("Не удалось инициализировать папку данных TURNPLUS:\n{e}"));
+            return;
+        }
+    };
     let shared_state = Arc::new(AppState::new(storage));
 
-    let app = tauri::Builder::default()
+    let build_res = tauri::Builder::default()
         .manage(shared_state)
         .setup(|app| {
-            setup_tray(app)?;
+            if let Err(err) = setup_tray(app) {
+                let handle = app.handle();
+                let state = handle.state::<Arc<AppState>>();
+                state.push_log(
+                    handle,
+                    "warn",
+                    "app",
+                    format!("Не удалось инициализировать значок трея: {err}"),
+                );
+            }
 
             // Probe engine version in the background
             let handle = app.handle().clone();
@@ -732,8 +773,15 @@ pub fn run() {
             delete_subscription,
             clear_logs,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building TURNPLUS Tauri application");
+        .build(tauri::generate_context!());
+
+    let app = match build_res {
+        Ok(app) => app,
+        Err(e) => {
+            report_startup_error(&format!("Ошибка инициализации окна TURNPLUS:\n{e}"));
+            return;
+        }
+    };
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
