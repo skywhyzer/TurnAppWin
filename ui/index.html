@@ -328,6 +328,19 @@
 
               <div class="setting-row">
                 <div>
+                  <div class="setting-label">Воркеры (потоки)</div>
+                  <div class="setting-desc">Больше потоков — выше скорость через TURN</div>
+                </div>
+                <div class="segmented segmented-sm" id="workersSegmented">
+                  <button type="button" class="seg-btn active" data-workers="9">9</button>
+                  <button type="button" class="seg-btn" data-workers="12">12</button>
+                  <button type="button" class="seg-btn" data-workers="18">18</button>
+                  <button type="button" class="seg-btn" data-workers="27">27</button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div>
                   <div class="setting-label">MTU</div>
                   <div class="setting-desc">Размер пакета туннеля (по умолчанию 1280)</div>
                 </div>

@@ -111,9 +111,9 @@ func (c *obfsDirectConn) SetWriteDeadline(t time.Time) error { return c.relay.Se
 var handshakeSem = make(chan struct{}, 16)
 
 // dtlsHandshakeTimeout — сколько ждать рукопожатие. Через VK оно занимает
-// доли секунды; если за 20 с (с повтором полётов каждые 0,5 с) не прошло —
-// дальше ждать бесполезно, лучше переподключить поток. Было 50 с.
-const dtlsHandshakeTimeout = 20 * time.Second
+// доли секунды; если за 8 с (с повтором полётов каждые 0,5 с — 16 повторов)
+// не прошло — релей/поток потерян, лучше быстро переподключиться. Было 20 с.
+const dtlsHandshakeTimeout = 8 * time.Second
 
 // dtlsFlightInterval — как часто DTLS повторяет потерянный полёт
 // (по умолчанию в pion 1 с).
@@ -497,6 +497,37 @@ func requestSessionConfig(
 	return c, true, nil
 }
 
+// configClaimGate координирует запрос GETCONF между воркерами группы.
+// Воркер захватывает право запросить конфиг только ПОСЛЕ успешного
+// TURN Allocate + DTLS Handshake, чтобы один зависший на мёртвом релее
+// воркер не блокировал старт туннеля для остальных уже готовых воркеров.
+type configClaimGate struct {
+	sent     atomic.Int32
+	inFlight atomic.Int32
+}
+
+func (g *configClaimGate) tryClaim() bool {
+	if g == nil || g.sent.Load() != 0 {
+		return false
+	}
+	return g.inFlight.CompareAndSwap(0, 1)
+}
+
+func (g *configClaimGate) finish(delivered bool) {
+	if g == nil {
+		return
+	}
+	if delivered {
+		g.sent.Store(1)
+	} else {
+		g.inFlight.Store(0)
+	}
+}
+
+func (g *configClaimGate) isSent() bool {
+	return g != nil && g.sent.Load() != 0
+}
+
 func RunSession(
 	ctx context.Context,
 	tp *TurnParams,
@@ -504,6 +535,30 @@ func RunSession(
 	d *Dispatcher,
 	localPort string,
 	getConfig bool,
+	configCh chan<- string,
+	sessionID, attempt int,
+	health *turnHealth,
+	creds *Credentials,
+	deviceID, password string,
+	stats *Stats,
+	allocateGate <-chan time.Time,
+) (bool, error) {
+	return runSessionWithClaim(
+		ctx, tp, peer, d, localPort,
+		getConfig, nil, configCh,
+		sessionID, attempt, health, creds,
+		deviceID, password, stats, allocateGate,
+	)
+}
+
+func runSessionWithClaim(
+	ctx context.Context,
+	tp *TurnParams,
+	peer *net.UDPAddr,
+	d *Dispatcher,
+	localPort string,
+	getConfig bool,
+	configGate *configClaimGate,
 	configCh chan<- string,
 	sessionID, attempt int,
 	health *turnHealth,
@@ -533,10 +588,38 @@ func RunSession(
 		}
 	}()
 
+	// Захватываем право на GETCONF только после того, как TURN + DTLS реально
+	// поднялись — первый готовый воркер сразу получает конфиг без ожидания
+	// таймаута у других воркеров.
+	doGetConfig := false
+	if configCh != nil {
+		if configGate != nil {
+			if getConfig {
+				doGetConfig = configGate.tryClaim()
+			}
+		} else {
+			doGetConfig = getConfig
+		}
+	}
+
+	claimReleased := false
+	releaseClaim := func(delivered bool) {
+		if claimReleased {
+			return
+		}
+		claimReleased = true
+		if doGetConfig && configGate != nil {
+			configGate.finish(delivered)
+		}
+	}
+	if doGetConfig && configGate != nil {
+		defer releaseClaim(false)
+	}
+
 	// Запрос конфига (с максимумом 1 локальным переходом на следующий data-alive relay при сбое GETCONF).
 	localFailoverDone := false
 
-	if getConfig && configCh != nil {
+	if doGetConfig && configCh != nil {
 		setupCancel := func() {}
 		setupCtx := ctx
 		for {
@@ -643,11 +726,12 @@ func RunSession(
 				return false, nextErr
 			}
 		}
+		releaseClaim(configDelivered)
 	} else if stopSetup != nil {
 		stopSetup()
 	}
 
-	return runActiveSession(ctx, att, tp, d, getConfig && configCh != nil, configDelivered, sessionID, health, deviceID, password, stats)
+	return runActiveSession(ctx, att, tp, d, doGetConfig && configCh != nil, configDelivered, sessionID, health, deviceID, password, stats)
 }
 
 func runActiveSession(

@@ -149,9 +149,9 @@ func workerGroupWithPool(
 		}
 	}
 
-	var configSent int32
+	configGate := &configClaimGate{}
 	if !getConfig {
-		configSent = 1
+		configGate.sent.Store(1)
 	}
 
 	// Doze-mode пауза
@@ -196,7 +196,6 @@ func workerGroupWithPool(
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
 	markDiagCredsReady()
 
-	var configRequestInFlight int32
 	var getConfTimeoutStreak atomic.Int32
 	var wg sync.WaitGroup
 	var refreshMu sync.Mutex
@@ -452,30 +451,21 @@ func workerGroupWithPool(
 					continue
 				}
 
-				getConf := false
-				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
-					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
-				}
 				var cc chan<- string
-				if getConf {
+				if shouldGetConfig && !configGate.isSent() {
 					cc = configCh
 				}
 
 				activeHash, credsSnapshot := groupCreds.snapshot()
 
 				sessStarted := time.Now()
-				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
-					getConf, cc, wid, attempt, health, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+				configDelivered, sessErr := runSessionWithClaim(ctx, tp, peer, d, localPort,
+					shouldGetConfig, configGate, cc, wid, attempt, health, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
 
 				quotaRetry := false
 				fastRetry := false
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-						getConfTimeoutStreak.Store(0)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
+				if configDelivered {
+					getConfTimeoutStreak.Store(0)
 				}
 
 				if sessErr != nil {
@@ -493,7 +483,7 @@ func workerGroupWithPool(
 					isTurnQuota := strings.Contains(errStrLower, "quota") || strings.Contains(errStr, "486")
 					quotaRetry = isTurnQuota
 					turnCredRefreshNeeded := turnCredRefreshNeededByError(errStr, sessErr)
-					isGetConfTimeout := getConf && !configDelivered && isGetConfTimeoutError(errStr)
+					isGetConfTimeout := shouldGetConfig && !configGate.isSent() && !configDelivered && isGetConfTimeoutError(errStr)
 
 					if hint := workerErrorHint(sessErr); hint != "" {
 						errStr += " | " + hint
@@ -546,7 +536,7 @@ func workerGroupWithPool(
 						// обновляем креды (credGate не даст спамить).
 						if shouldRefreshCredsOnGetConfTimeout(
 							streak,
-							atomic.LoadInt32(&configSent) == 0,
+							!configGate.isSent(),
 							getVkAuthMode() != "account" || localAutonomousCredsActive.Load() || getRemoteCredsConfig().enabled(),
 						) {
 							log.Printf("[ВОРКЕР #%d] [TURN] Повторный таймаут GETCONF (%d-й раз подряд) — обновляем TURN-креды", wid, streak)

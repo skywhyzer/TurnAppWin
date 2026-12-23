@@ -1022,12 +1022,10 @@ func main() {
 		*numW = maxWorkers
 	}
 	if getVkAuthMode() == "account" {
-		// Креды выдаёт cred-minter: каждый подписчик — отдельный гостевой
-		// участник VK Teams (своя квота ~10 аллокаций на пару userid+relay),
-		// поэтому 9 воркеров на 2 relay укладываются в квоту.
-		const accountMaxWorkers = 9
+		// Пользователь может увеличить число потоков до 27 (до 3 групп по 9 воркеров).
+		const accountMaxWorkers = 27
 		if *numW > accountMaxWorkers {
-			log.Printf("[КЛИЕНТ] Аккаунт VK: TURN-квота ~%d relay на сессию, потоков %d -> %d", accountMaxWorkers, *numW, accountMaxWorkers)
+			log.Printf("[КЛИЕНТ] Аккаунт VK: максимум %d потоков, потоков %d -> %d", accountMaxWorkers, *numW, accountMaxWorkers)
 			*numW = accountMaxWorkers
 		}
 		if *numW < 1 {

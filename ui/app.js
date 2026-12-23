@@ -21,6 +21,7 @@
     connection_mode: 'wintun',
     bs_mode: 'auto',
     mtu: 1280,
+    workers: 9,
     obfs_mode: 'video',
     go_dns: 'yandex',
     turn_transport: 'udp',
@@ -532,6 +533,7 @@
 
     settingsSavedBadge: $('settingsSavedBadge'),
     tunnelModeSegmented: $('tunnelModeSegmented'),
+    workersSegmented: $('workersSegmented'),
     mtuInput: $('mtuInput'),
     obfsSegmented: $('obfsSegmented'),
     turnTransportSegmented: $('turnTransportSegmented'),
@@ -651,8 +653,8 @@
     }
     const ms = Math.round(Number(val));
     if (ms < 0) return { text: 'Ошибка', cls: 'ping-bad', title: '' };
-    if (ms < 100) return { text: ms + ' ms', cls: 'ping-good', title: '' };
-    if (ms < 250) return { text: ms + ' ms', cls: 'ping-med', title: '' };
+    if (ms <= 250) return { text: ms + ' ms', cls: 'ping-good', title: '' };
+    if (ms <= 450) return { text: ms + ' ms', cls: 'ping-med', title: '' };
     return { text: ms + ' ms', cls: 'ping-bad', title: '' };
   }
 
@@ -666,6 +668,7 @@
       connection_mode: merged.connection_mode === 'socks' ? 'socks' : 'wintun',
       bs_mode: ['auto', 'on', 'off'].includes(merged.bs_mode) ? merged.bs_mode : 'auto',
       mtu: Math.min(9000, Math.max(576, Number(merged.mtu) || 1280)),
+      workers: Math.min(27, Math.max(1, Number(merged.workers) || 9)),
       obfs_mode: merged.obfs_mode === 'audio' ? 'audio' : 'video',
       go_dns: ['yandex', 'system', 'cloudflare'].includes(merged.go_dns) ? merged.go_dns : 'yandex',
       turn_transport: merged.turn_transport === 'tcp' ? 'tcp' : 'udp',
@@ -813,8 +816,9 @@
     }
 
     dom.selectedServerFlag.innerHTML = renderFlagSvg(srv.country_code);
-    dom.selectedServerName.textContent = srv.name || srv.peer || srv.id;
-    dom.selectedServerSub.textContent = srv.peer || '';
+    dom.selectedServerName.textContent = srv.name || 'Сервер';
+    const subObj = srv.subscription_id ? state.subscriptions.find((s) => s.id === srv.subscription_id) : null;
+    dom.selectedServerSub.textContent = subObj ? (subObj.name || 'Подписка') : 'Ручной сервер';
     if (state.pingingIds.has(srv.id)) {
       dom.selectedServerPing.className = 'ping-pill ping-none';
       dom.selectedServerPing.innerHTML = '<span class="mini-spinner" aria-hidden="true"></span><span>…</span>';
@@ -967,7 +971,7 @@
 
       const nameEl = document.createElement('span');
       nameEl.className = 'server-name';
-      nameEl.textContent = srv.name || srv.peer || srv.id;
+      nameEl.textContent = srv.name || 'Сервер';
 
       const badgeEl = document.createElement('span');
       badgeEl.className = 'source-badge' + (srv.subscription_id ? '' : ' manual');
@@ -975,12 +979,7 @@
       badgeEl.title = sourceLabel;
 
       topLine.append(nameEl, badgeEl);
-
-      const hostEl = document.createElement('div');
-      hostEl.className = 'server-host';
-      hostEl.textContent = srv.peer || '';
-
-      main.append(topLine, hostEl);
+      main.append(topLine);
 
       const right = document.createElement('div');
       right.className = 'server-right';
@@ -1204,6 +1203,7 @@
     const s = buildFullSettings();
     setSegmentedValue(dom.bsSegmented, 'bs', s.bs_mode);
     setSegmentedValue(dom.tunnelModeSegmented, 'tunnelMode', s.connection_mode);
+    setSegmentedValue(dom.workersSegmented, 'workers', String(s.workers));
     dom.mtuInput.value = String(s.mtu);
     setSegmentedValue(dom.obfsSegmented, 'obfs', s.obfs_mode);
     setSegmentedValue(dom.turnTransportSegmented, 'turnTransport', s.turn_transport);
@@ -1663,7 +1663,7 @@
     const srv = state.servers.find((s) => s.id === state.selectedServerId);
     const lines = [
       `TURNPLUS Диагностика (${dom.engineVersion.textContent || 'unknown'})`,
-      srv ? `Сервер: ${srv.name || srv.id} (${srv.peer || ''})` : 'Сервер: не выбран',
+      srv ? `Сервер: ${srv.name || srv.id}` : 'Сервер: не выбран',
     ];
     if (report) {
       lines.push(
@@ -1711,11 +1711,23 @@
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
-    // BS segmented switch
-    dom.bsSegmented.addEventListener('click', (e) => {
+    // BS segmented switch (if active tunnel is running, reconnect immediately with new BS mode)
+    dom.bsSegmented.addEventListener('click', async (e) => {
       const btn = e.target.closest('.seg-btn');
       if (!btn) return;
-      saveSettingsPatch({ bs_mode: btn.dataset.bs }, false);
+      const nextBs = btn.dataset.bs;
+      const prevBs = state.settings?.bs_mode || 'auto';
+      await saveSettingsPatch({ bs_mode: nextBs }, false);
+      const st = state.connectionState?.status || 'idle';
+      if (nextBs !== prevBs && (st === 'connected' || st === 'connecting') && state.selectedServerId) {
+        const labels = { auto: 'Авто', on: 'Вкл (TURN)', off: 'Выкл (напрямую)' };
+        showToast('Переподключение (БС: ' + (labels[nextBs] || nextBs) + ')...');
+        try {
+          await invoke('connect', { serverId: state.selectedServerId });
+        } catch (err) {
+          showToast(extractError(err), 'error');
+        }
+      }
     });
 
     // Servers toolbar
@@ -1747,6 +1759,12 @@
       const btn = e.target.closest('.seg-btn');
       if (!btn) return;
       saveSettingsPatch({ connection_mode: btn.dataset.tunnelMode });
+    });
+
+    dom.workersSegmented.addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      saveSettingsPatch({ workers: Number(btn.dataset.workers) || 9 });
     });
 
     let mtuDebounce = null;

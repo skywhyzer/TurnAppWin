@@ -2,7 +2,7 @@ use regex::Regex;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -373,6 +373,18 @@ impl AppState {
 
     /// Connects to the given server using current AppSettings.
     pub async fn connect(self: &Arc<Self>, app: &AppHandle, server_id: &str) -> Result<(), String> {
+        self.connect_with_bs_override(app, server_id, None).await
+    }
+
+    /// Connects to the given server, optionally overriding `bs_mode` for this session
+    /// (used for automatic `ROUTE_FALLBACK` from direct to TURN).
+    pub fn connect_with_bs_override<'a>(
+        self: &'a Arc<Self>,
+        app: &'a AppHandle,
+        server_id: &'a str,
+        bs_override: Option<BsMode>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
         // Disconnect any existing session first
         if self.running.lock().await.is_some() {
             self.disconnect(app).await;
@@ -387,11 +399,14 @@ impl AppState {
             .cloned()
             .ok_or_else(|| "Сервер не найден".to_string())?;
 
-        let settings = self
+        let mut settings = self
             .settings
             .lock()
             .map(|s| s.clone().normalized())
             .unwrap_or_default();
+        if let Some(forced_bs) = bs_override {
+            settings.bs_mode = forced_bs;
+        }
 
         // Persist selected server id
         {
@@ -523,45 +538,69 @@ impl AppState {
             BsMode::Auto => "auto".to_string(),
         };
 
-        // Shared mutable route hint for this session
+        // Shared mutable route hint and fallback flag for this session
         let route_hint = Arc::new(Mutex::new(default_route));
+        let fallback_to_turn = Arc::new(AtomicBool::new(false));
+        let server_id_owned = server.id.clone();
 
-        // Spawn stdout reader
+        // Spawn stdout reader (lossy UTF-8 so CP866/non-UTF-8 lines never kill the reader)
         if let Some(out) = stdout {
             let state_arc = Arc::clone(self);
             let app_clone = app.clone();
             let conn_mode_clone = conn_mode.clone();
             let route_hint_clone = Arc::clone(&route_hint);
+            let fallback_clone = Arc::clone(&fallback_to_turn);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    state_arc.handle_engine_output_line(
-                        &app_clone,
-                        session_id,
-                        &conn_mode_clone,
-                        &route_hint_clone,
-                        &line,
-                    );
+                let mut reader = BufReader::new(out);
+                let mut buf = Vec::with_capacity(512);
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            state_arc.handle_engine_output_line(
+                                &app_clone,
+                                session_id,
+                                &conn_mode_clone,
+                                &route_hint_clone,
+                                &fallback_clone,
+                                &line,
+                            );
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
         }
 
-        // Spawn stderr reader
+        // Spawn stderr reader (lossy UTF-8 so CP866 output from route.exe/netsh never kills stats/logs)
         if let Some(err) = stderr {
             let state_arc = Arc::clone(self);
             let app_clone = app.clone();
             let conn_mode_clone = conn_mode.clone();
             let route_hint_clone = Arc::clone(&route_hint);
+            let fallback_clone = Arc::clone(&fallback_to_turn);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    state_arc.handle_engine_output_line(
-                        &app_clone,
-                        session_id,
-                        &conn_mode_clone,
-                        &route_hint_clone,
-                        &line,
-                    );
+                let mut reader = BufReader::new(err);
+                let mut buf = Vec::with_capacity(512);
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            state_arc.handle_engine_output_line(
+                                &app_clone,
+                                session_id,
+                                &conn_mode_clone,
+                                &route_hint_clone,
+                                &fallback_clone,
+                                &line,
+                            );
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
         }
@@ -569,6 +608,7 @@ impl AppState {
         // Spawn supervisor task
         let state_arc = Arc::clone(self);
         let app_clone = app.clone();
+        let fallback_for_supervisor = Arc::clone(&fallback_to_turn);
         tokio::spawn(async move {
             let mut user_stopped = false;
             let exit_status = tokio::select! {
@@ -601,6 +641,31 @@ impl AppState {
                 if user_stopped {
                     state_arc.push_log(&app_clone, "info", "app", "Подключение остановлено");
                     state_arc.set_connection_state(&app_clone, ConnectionState::Idle);
+                } else if fallback_for_supervisor.load(Ordering::SeqCst) {
+                    state_arc.push_log(
+                        &app_clone,
+                        "warn",
+                        "app",
+                        "Прямой маршрут потерян — автоматическое переподключение через TURN...",
+                    );
+                    state_arc.set_connection_state(
+                        &app_clone,
+                        ConnectionState::Connecting {
+                            step: "Переподключение через TURN...".to_string(),
+                        },
+                    );
+                    let reconnect_state = Arc::clone(&state_arc);
+                    let reconnect_app = app_clone.clone();
+                    let reconnect_server = server_id_owned.clone();
+                    tokio::spawn(async move {
+                        let _ = reconnect_state
+                            .connect_with_bs_override(
+                                &reconnect_app,
+                                &reconnect_server,
+                                Some(BsMode::On),
+                            )
+                            .await;
+                    });
                 } else {
                     let already_failed = state_arc
                         .connection_state
@@ -629,6 +694,7 @@ impl AppState {
         });
 
         Ok(())
+        })
     }
 
     fn handle_engine_output_line(
@@ -637,6 +703,7 @@ impl AppState {
         session_id: u64,
         conn_mode: &str,
         route_hint: &Arc<Mutex<String>>,
+        fallback_to_turn: &Arc<AtomicBool>,
         raw_line: &str,
     ) {
         if self.active_session_id.load(Ordering::SeqCst) != session_id {
@@ -719,6 +786,9 @@ impl AppState {
                 }
             }
             EngineEvent::RouteFallback { mode, reason } => {
+                if mode.eq_ignore_ascii_case("turn") {
+                    fallback_to_turn.store(true, Ordering::SeqCst);
+                }
                 if let Ok(mut r) = route_hint.lock() {
                     *r = mode.clone();
                 }
@@ -1445,7 +1515,11 @@ pub fn build_connect_args(
 
     let diag_ports = build_diag_ports(server);
     let peer = effective_peer(server);
-    let workers = server.workers_per_hash.clamp(1, 27);
+    let workers = if settings.workers > 0 {
+        settings.workers.clamp(1, 27)
+    } else {
+        server.workers_per_hash.clamp(1, 27)
+    };
     let listen_port = if server.listen_port > 0 {
         server.listen_port
     } else {

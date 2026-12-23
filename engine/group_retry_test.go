@@ -133,3 +133,32 @@ func TestNextBindingIntervalJitterBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigClaimGateSemantics(t *testing.T) {
+	var gate configClaimGate
+	if gate.isSent() {
+		t.Fatal("fresh gate should not be marked sent")
+	}
+	if !gate.tryClaim() {
+		t.Fatal("first tryClaim should succeed")
+	}
+	if gate.tryClaim() {
+		t.Fatal("second concurrent tryClaim should fail while in flight")
+	}
+	// Failed GETCONF releases the claim for another ready worker.
+	gate.finish(false)
+	if gate.isSent() {
+		t.Fatal("finish(false) must not mark gate as sent")
+	}
+	if !gate.tryClaim() {
+		t.Fatal("tryClaim after finish(false) should succeed")
+	}
+	// Delivered GETCONF permanently marks sent.
+	gate.finish(true)
+	if !gate.isSent() {
+		t.Fatal("finish(true) must mark gate as sent")
+	}
+	if gate.tryClaim() {
+		t.Fatal("tryClaim after finish(true) must fail")
+	}
+}

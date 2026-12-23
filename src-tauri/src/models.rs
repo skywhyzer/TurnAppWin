@@ -83,6 +83,8 @@ pub struct AppSettings {
     pub connection_mode: String,
     pub bs_mode: BsMode,
     pub mtu: u16,
+    /// Number of tunnel workers (1..=27, default 9)
+    pub workers: u8,
     /// `"video"` or `"audio"`
     pub obfs_mode: String,
     /// `"yandex"`, `"system"`, or `"cloudflare"`
@@ -100,6 +102,7 @@ impl Default for AppSettings {
             connection_mode: "wintun".to_string(),
             bs_mode: BsMode::Auto,
             mtu: DEFAULT_MTU,
+            workers: DEFAULT_WORKERS_PER_HASH,
             obfs_mode: "video".to_string(),
             go_dns: "yandex".to_string(),
             turn_transport: "udp".to_string(),
@@ -119,6 +122,11 @@ impl AppSettings {
         };
         if self.mtu < 576 || self.mtu > 9000 {
             self.mtu = DEFAULT_MTU;
+        }
+        if self.workers == 0 {
+            self.workers = DEFAULT_WORKERS_PER_HASH;
+        } else if self.workers > 27 {
+            self.workers = 27;
         }
         self.obfs_mode = if self.obfs_mode.trim().eq_ignore_ascii_case("audio") {
             "audio".to_string()

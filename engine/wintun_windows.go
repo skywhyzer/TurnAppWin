@@ -184,6 +184,7 @@ func wintunExecCmd(ctx context.Context, tool string, args ...string) (string, er
 }
 
 func truncateWintunOutput(text string) string {
+	text = strings.ToValidUTF8(text, "")
 	text = strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimSpace(text))
 	if len(text) > wintunMaxCmdOutputLog {
 		return text[:wintunMaxCmdOutputLog] + "..."

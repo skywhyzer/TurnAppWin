@@ -764,8 +764,53 @@ fn report_startup_error(msg: &str) {
     }
 }
 
+#[cfg(windows)]
+fn acquire_single_instance_guard() -> Option<isize> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let mutex_name: Vec<u16> = OsStr::new("Local\\TURNPLUS_Desktop_SingleInstance_v1")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle: HANDLE = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if handle.is_null() {
+            return Some(0);
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let title: Vec<u16> = OsStr::new("TURNPLUS")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            CloseHandle(handle);
+            return None;
+        }
+        Some(handle as isize)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let _single_instance_guard = match acquire_single_instance_guard() {
+        Some(h) => h,
+        None => return,
+    };
+
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
